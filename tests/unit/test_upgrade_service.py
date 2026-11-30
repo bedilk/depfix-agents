@@ -93,3 +93,31 @@ def test_old_behaviour_is_one_setting_away(tmp_path: Path) -> None:
 
     assert result.committable == []
     assert result.rejected_reason == "no source migration produced an edit"
+
+
+def test_lockfile_refresh_keeps_committed_base_and_drops_new_lockfiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from depfix.core import upgrade_service
+
+    (tmp_path / "package-lock.json").write_text('{"v": 1}\n')
+    (tmp_path / "web").mkdir()
+
+    def fake_refresh(root: Path, **_: object) -> tuple[bool, str]:
+        (root / "package-lock.json").write_text('{"v": 2}\n')
+        (root / "web" / "package-lock.json").write_text("{}\n")
+        return True, "npm install --package-lock-only"
+
+    monkeypatch.setattr("depfix.codemods.lockfile.try_refresh_javascript_lockfile", fake_refresh)
+    from depfix.apply.workspace import WorkspaceEditor
+
+    checkout = Checkout(path=tmp_path, is_temporary=True)
+    edits, _ = upgrade_service._refresh_lockfile(
+        checkout, WorkspaceEditor(checkout), _plan("npm", 0), Settings()
+    )
+
+    (edit,) = edits
+    assert edit.relpath == "package-lock.json"
+    assert edit.original_content == '{"v": 1}\n'
+    assert (tmp_path / "package-lock.json").read_text() == '{"v": 2}\n'
+    assert not (tmp_path / "web" / "package-lock.json").exists()

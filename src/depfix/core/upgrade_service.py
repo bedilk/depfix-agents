@@ -312,6 +312,13 @@ def _refresh_lockfile(checkout, editor, plan: UpgradePlan, settings) -> tuple[li
     from depfix.codemods.lockfile import lockfile_paths, try_refresh_javascript_lockfile
 
     if _language(plan.ecosystem) == "javascript":
+        # Only refresh lockfiles the repository already commits; a lockfile
+        # the package manager creates from nothing is not part of the upgrade
+        # (and cannot be replayed onto a fresh clone at apply time).
+        existing: dict[object, bytes] = {}
+        for lp in lockfile_paths(checkout.path):
+            with contextlib.suppress(OSError):
+                existing[lp.resolve()] = lp.read_bytes()
         ok, message = try_refresh_javascript_lockfile(
             checkout.path,
             timeout=settings.verify_install_timeout,
@@ -321,9 +328,16 @@ def _refresh_lockfile(checkout, editor, plan: UpgradePlan, settings) -> tuple[li
             return [], f"lockfile refresh failed: {message}"
         lock_edits = []
         for lp in lockfile_paths(checkout.path):
+            if lp.resolve() not in existing:
+                with contextlib.suppress(OSError):
+                    lp.unlink()
+                continue
             relpath = lp.relative_to(checkout.path).as_posix()
             try:
                 new_content = lp.read_text(encoding="utf-8")
+                # Put the committed bytes back first, so the edit's recorded
+                # base is the repository's lockfile, not the refreshed one.
+                lp.write_bytes(existing[lp.resolve()])
                 lock_edits.append(
                     editor.write_fix(
                         relpath,

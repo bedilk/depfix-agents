@@ -1729,7 +1729,8 @@ class Orchestrator:
         edits: list[FileEdit] = []
         for planned in artifact.edits:
             path = checkout.path / planned.relpath
-            if path.read_text(encoding="utf-8") != planned.original_content:
+            actual = path.read_text(encoding="utf-8") if path.exists() else ""
+            if actual != planned.original_content:
                 raise ValueError(
                     f"plan artifact is stale: {planned.relpath} no longer matches its "
                     "planned base; run `depfix plan` again"
@@ -1991,7 +1992,8 @@ class Orchestrator:
         edits: list[FileEdit] = []
         for planned in artifact.edits:
             path = checkout.path / planned.relpath
-            actual = path.read_text(encoding="utf-8")
+            # A file the plan created (e.g. a generated lockfile) has no base.
+            actual = path.read_text(encoding="utf-8") if path.exists() else ""
             if actual != planned.original_content:
                 raise ValueError(
                     f"plan artifact is stale: {planned.relpath} no longer matches its planned base"
