@@ -74,15 +74,45 @@ def _parse_provider(entry: Any, where: str) -> ProviderSpec:
             "derived from each provider's feeds (the old and replacement APIs of "
             "classified changes). Delete the key."
         )
+    sdk_packages = _parse_sdk_packages(entry.get("sdk_packages"), where)
     return ProviderSpec(
         id=provider_id.strip(),
         name=str(entry.get("name") or provider_id).strip(),
-        feeds=feeds,
-        sdk_packages=_parse_sdk_packages(entry.get("sdk_packages"), where),
+        feeds=_with_registry_feeds(feeds, sdk_packages),
+        sdk_packages=sdk_packages,
         api_version_scheme=_optional_str(entry.get("api_version_scheme")),
         api_base_urls=_str_tuple(entry.get("api_base_urls"), f"{where}.api_base_urls"),
         enabled=bool(entry.get("enabled", True)),
     )
+
+
+_REGISTRY_FEEDS = {
+    "npm": (SourceKind.NPM_DIST_TAG, "package"),
+    "pypi": (SourceKind.PYPI_DIST_TAG, "package"),
+    "rubygems": (SourceKind.RUBYGEMS_DIST_TAG, "gem"),
+}
+
+
+def _with_registry_feeds(
+    feeds: tuple[FeedSpec, ...], sdk_packages: tuple[SdkPackage, ...]
+) -> tuple[FeedSpec, ...]:
+    """Add a registry version feed for every SDK package that has none.
+
+    Version drift is detected from these feeds. Without one, a declared SDK
+    (e.g. a gem listed under ``sdk_packages`` but never given a
+    ``rubygems_dist_tag`` feed) is scanned but never bumped.
+    """
+    have = {(f.kind, str(f.config.get("package") or f.config.get("gem") or "")) for f in feeds}
+    extra: list[FeedSpec] = []
+    for sdk in sdk_packages:
+        registry = _REGISTRY_FEEDS.get(sdk.ecosystem)
+        if registry is None:
+            continue
+        kind, key = registry
+        if (kind, sdk.name) not in have:
+            have.add((kind, sdk.name))
+            extra.append(FeedSpec(kind=kind, config={key: sdk.name}))
+    return feeds + tuple(extra)
 
 
 def _parse_feed(entry: Any, where: str) -> FeedSpec:

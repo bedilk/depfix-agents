@@ -236,3 +236,24 @@ def test_rubygems_release_age_lookup() -> None:
         )
 
     assert published is not None and published.isoformat().startswith("2026-11-19T03:50:24")
+
+
+def test_every_sdk_package_gets_a_registry_feed(tmp_path: Path) -> None:
+    from depfix.providers.loader import load_providers_file
+    from depfix.sources.models import SourceKind
+
+    (tmp_path / "providers.yaml").write_text(
+        "providers:\n"
+        "  - id: twilio\n"
+        "    sdk_packages:\n"
+        "      - {name: twilio, ecosystem: npm}\n"
+        "      - {name: twilio-ruby, ecosystem: rubygems}\n"
+        "    feeds:\n"
+        "      - {kind: npm_dist_tag, package: twilio}\n"
+    )
+
+    (provider,) = load_providers_file(tmp_path / "providers.yaml")
+    feeds = {(f.kind, f.config.get("package") or f.config.get("gem")) for f in provider.feeds}
+
+    assert (SourceKind.RUBYGEMS_DIST_TAG, "twilio-ruby") in feeds
+    assert len([f for f in provider.feeds if f.kind is SourceKind.NPM_DIST_TAG]) == 1

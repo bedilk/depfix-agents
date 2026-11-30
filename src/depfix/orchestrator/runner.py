@@ -424,10 +424,43 @@ class Orchestrator:
                 len(ordered),
             )
 
+        # Several feed records can describe the same version move (the registry
+        # drift itself, plus e.g. a "Ruby >= 2.6" requirement note for the same
+        # release). They make identical manifest edits, so only the first gets
+        # a PR; the registry's own record is put first.
+        def _span(c: BreakingChange) -> tuple[str, str, str] | None:
+            if c.kind is not ChangeKind.DEPENDENCY_VERSION_BUMP:
+                return None
+            return (c.package, c.old_version, c.new_version)
+
+        ordered = sorted(
+            ordered,
+            key=lambda c: _span(c) is not None and c.old_api != f"{c.package}@{c.old_version}",
+        )
+        bumped_spans: dict[tuple[str, str, str], str] = {}
+
         for change in ordered:
             if self._budget.expired:
                 stopped_early = True
                 break
+
+            span = _span(change)
+            if span is not None and span in bumped_spans:
+                change_outcomes.append(
+                    ChangeOutcome(
+                        dedupe_key=change.dedupe_key,
+                        package=change.package,
+                        old_api=change.old_api,
+                        kind=change.kind.value,
+                        skip_reason=SkipReason.ALREADY_TERMINAL,
+                        skip_detail_text=(
+                            f"same version bump as {bumped_spans[span][:12]} in this run"
+                        ),
+                    )
+                )
+                continue
+            if span is not None:
+                bumped_spans[span] = change.dedupe_key
 
             if (repo_full_name, change.dedupe_key) in self._covered_this_run:
                 change_outcomes.append(
@@ -2044,7 +2077,11 @@ class Orchestrator:
                 edits=edits,
             )
         confidence_floor = ConfidenceTier(self._settings.draft_below_confidence)
-        auto_draft = not fix_result.confidence.at_least(confidence_floor)
+        # A plain version bump opens ready for review, like Dependabot's, even
+        # when the repo has no tests to raise its confidence; majors and code
+        # rewrites still arrive here with ``draft`` already set.
+        plain_bump = change.kind is ChangeKind.DEPENDENCY_VERSION_BUMP
+        auto_draft = not plain_bump and not fix_result.confidence.at_least(confidence_floor)
         pr = open_pull_request(
             owner=owner,
             repo=name,
