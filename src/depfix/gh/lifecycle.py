@@ -495,9 +495,10 @@ def stale_prs(prs: Iterable[OpenPr], current: dict[tuple[str, str], str]) -> lis
             if key not in current:
                 reasons.append(f"{member.package} is no longer a dependency")
             elif version_at_least(current[key], member.to_version):
+                same = version_at_least(member.to_version, current[key])
                 reasons.append(
-                    f"{member.package} is already at {current[key]} "
-                    f"(this PR updates it to {member.to_version})"
+                    f"{member.package} is already at {current[key]}"
+                    + ("" if same else f", newer than this PR's {member.to_version}")
                 )
             else:
                 reasons = []
