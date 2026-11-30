@@ -42,7 +42,7 @@ def test_preserves_extras_and_environment_marker(tmp_path: Path) -> None:
 
     bump = _only(build_pypi_dependency_drift_bumps(tmp_path, _drift("openai", "1.0.0", "1.4.3")))
 
-    assert bump.fixed_content == 'openai[datalib]==1.4.3 ; python_version >= "3.9"\n'
+    assert bump.fixed_content == 'openai[datalib]>=1.4.3 ; python_version >= "3.9"\n'
 
 
 def test_normalizes_package_name_per_pep503(tmp_path: Path) -> None:
@@ -65,7 +65,7 @@ def test_bumps_pep621_list_dependency(tmp_path: Path) -> None:
     bump = _only(build_pypi_dependency_drift_bumps(tmp_path, _drift("openai", "1.0.0", "1.4.3")))
 
     assert bump.manifest_relpath == "pyproject.toml"
-    assert '"openai==1.4.3"' in bump.fixed_content
+    assert '"openai>=1.4.3,<2"' in bump.fixed_content
     assert '"rich"' in bump.fixed_content
 
 
@@ -76,14 +76,27 @@ def test_bumps_poetry_table_dependency(tmp_path: Path) -> None:
 
     bump = _only(build_pypi_dependency_drift_bumps(tmp_path, _drift("openai", "1.2.0", "1.4.3")))
 
-    assert 'openai = "==1.4.3"' in bump.fixed_content
+    assert 'openai = "^1.4.3"' in bump.fixed_content
     assert 'python = "^3.12"' in bump.fixed_content
 
 
-def test_major_drift_declines(tmp_path: Path) -> None:
+def test_major_drift_is_bumped_for_review(tmp_path: Path) -> None:
     (tmp_path / "requirements.txt").write_text("openai==1.2.0\n")
 
-    assert build_pypi_dependency_drift_bumps(tmp_path, _drift("openai", "1.2.0", "2.0.0")) == []
+    bump = _only(build_pypi_dependency_drift_bumps(tmp_path, _drift("openai", "1.2.0", "2.0.0")))
+
+    assert bump.fixed_content == "openai==2.0.0\n"
+
+
+def test_major_drift_declines_under_automatic_policy(tmp_path: Path) -> None:
+    (tmp_path / "requirements.txt").write_text("openai==1.2.0\n")
+
+    assert (
+        build_pypi_dependency_drift_bumps(
+            tmp_path, _drift("openai", "1.2.0", "2.0.0"), policy="automatic"
+        )
+        == []
+    )
 
 
 def test_same_change_major_does_not_cross_a_manifest_major(tmp_path: Path) -> None:

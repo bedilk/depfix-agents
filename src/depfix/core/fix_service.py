@@ -361,11 +361,13 @@ def _run_dependency_drift(
         )
 
     cross_major = False
+    declines: list[str] = []
     if ecosystem == "javascript":
         from depfix.codemods.lockfile import build_dependency_drift_plan
 
         plan = build_dependency_drift_plan(checkout.path, change, scope=settings.drift_scope)
         cross_major = plan.cross_major
+        declines = plan.declines
         drift_bumps = [
             (
                 bump.manifest_relpath,
@@ -376,31 +378,28 @@ def _run_dependency_drift(
             )
             for bump in plan.bumps
         ]
-    elif ecosystem == "python":
-        from depfix.ecosystems.pypi_manifests import build_pypi_dependency_drift_bumps
+    elif ecosystem in ("python", "ruby"):
+        from depfix.ecosystems.version_bumps import drift_declaration_bumps
 
+        declared = drift_declaration_bumps(
+            checkout.path,
+            ecosystem,
+            change.package,
+            change.old_version,
+            change.new_version,
+            policy,
+        )
+        cross_major = declared.cross_major
+        declines = declared.declines
         drift_bumps = [
             (
                 bump.manifest_relpath,
                 bump.fixed_content,
                 bump.note,
-                f"Registry drift: {bump.package} {bump.old_spec} -> {bump.new_spec} "
+                f"Registry drift: {bump.package} {bump.old_range} -> {bump.new_range} "
                 f"in {bump.manifest_relpath}.",
             )
-            for bump in build_pypi_dependency_drift_bumps(checkout.path, change)
-        ]
-    elif ecosystem == "ruby":
-        from depfix.ecosystems.ruby_manifests import build_ruby_dependency_drift_bumps
-
-        drift_bumps = [
-            (
-                bump.manifest_relpath,
-                bump.fixed_content,
-                bump.note,
-                f"Registry drift: {bump.package} {bump.old_spec} -> {bump.new_spec} "
-                f"in {bump.manifest_relpath}.",
-            )
-            for bump in build_ruby_dependency_drift_bumps(checkout.path, change)
+            for bump in declared.bumps
         ]
     elif ecosystem == "go":
         from depfix.ecosystems.go_manifests import build_go_dependency_drift_bumps
@@ -433,7 +432,7 @@ def _run_dependency_drift(
 
     editor = WorkspaceEditor(checkout)
     edits: list[FileEdit] = []
-    notes: list[str] = plan.declines if ecosystem == "javascript" else []
+    notes: list[str] = list(declines)
     if not drift_bumps and not notes:
         notes.append(
             f"{change.package} drift detected via registry feed but no manifest in this "

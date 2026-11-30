@@ -2409,15 +2409,30 @@ def _cmd_ci(args: argparse.Namespace) -> int:
         return 2
     gh_auth.close()
 
+    # Dependabot proposes every newer release, however far ahead. A major step
+    # still opens for review (see _is_major_dependency_review); DRIFT_SCOPE
+    # set in the environment keeps the narrower default.
+    if "DRIFT_SCOPE" not in os.environ:
+        settings.drift_scope = "any"
+
     console.print(f"[bold]depfix ci[/bold] {repo}  providers: {', '.join(provider_ids)}")
     common = ["--providers-file", args.providers_file] if args.providers_file else []
     parser = build_parser()
     worst = 0
     scanned: list[str] = []
+
+    def stage(argv: list[str]) -> int:
+        # One provider's failure must not stop the others, and an unattended
+        # run should end with a readable line rather than a traceback.
+        try:
+            return _dispatch(parser.parse_args(argv))
+        except Exception as exc:
+            logger.exception("depfix %s failed", argv[0])
+            console.print(f"[red]depfix {argv[0]} failed: {type(exc).__name__}: {exc}[/red]")
+            return 1
+
     for provider_id in provider_ids:
-        rc = _dispatch(
-            parser.parse_args(["scan", "--repo", repo, "--provider", provider_id, *common])
-        )
+        rc = stage(["scan", "--repo", repo, "--provider", provider_id, *common])
         if rc == 0:
             scanned.append(provider_id)
         else:
@@ -2429,11 +2444,11 @@ def _cmd_ci(args: argparse.Namespace) -> int:
         return worst
 
     flags = [flag for provider_id in scanned for flag in ("--provider", provider_id)] + common
-    worst = max(worst, _dispatch(parser.parse_args(["plan", repo, *flags])))
+    worst = max(worst, stage(["plan", repo, *flags]))
     if args.dry_run:
         console.print("[dim]--dry-run: stopping after plan; no branches or PRs written.[/dim]")
         return worst
-    return max(worst, _dispatch(parser.parse_args(["apply", repo, *flags])))
+    return max(worst, stage(["apply", repo, *flags]))
 
 
 def _cmd_init(args: argparse.Namespace) -> int:

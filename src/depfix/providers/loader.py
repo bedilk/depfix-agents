@@ -6,6 +6,7 @@ missed breaking change, which is the exact failure mode we exist to remove.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,8 @@ import yaml
 
 from depfix.providers.models import FeedSpec, ProviderSpec, SdkPackage
 from depfix.sources.models import SourceKind
+
+logger = logging.getLogger(__name__)
 
 
 class ProviderConfigError(ValueError):
@@ -149,26 +152,40 @@ def detect_providers_from_manifests(
     if providers is None:
         providers = load_providers_file("providers.yaml")
 
-    sdk_to_provider: dict[str, ProviderSpec] = {}
-    all_sdk_names: list[str] = []
+    from depfix.ecosystems.registry import ecosystem_for_registry
+    from depfix.scanners.manifest import scan_manifests
+
+    # npm keeps its own lockfile-aware scanner; every other registry is read
+    # through its ecosystem's manifest scanner. Packages are matched per
+    # registry: PyPI ``stripe`` and npm ``stripe`` are different SDKs.
+    by_registry: dict[str, dict[str, ProviderSpec]] = {}
     for p in providers:
         if not p.enabled:
             continue
         for sdk in p.sdk_packages:
-            all_sdk_names.append(sdk.name)
-            sdk_to_provider[sdk.name] = p
+            by_registry.setdefault(sdk.ecosystem, {}).setdefault(sdk.name, p)
 
-    if not all_sdk_names:
-        return []
+    found: list[ProviderSpec] = []
+    npm = by_registry.pop("npm", {})
+    if npm:
+        found += [
+            npm[m.package] for m in scan_manifests(root, list(npm)).matches if m.package in npm
+        ]
+    for registry, packages in by_registry.items():
+        spec = ecosystem_for_registry(registry)
+        if spec is None or spec.scan_dependencies is None:
+            continue
+        try:
+            declared = spec.scan_dependencies(root, list(packages))
+        except Exception:
+            logger.debug("%s manifest scan failed under %s", registry, root, exc_info=True)
+            continue
+        found += [packages[d.package] for d in declared if d.package in packages]
 
-    from depfix.scanners.manifest import scan_manifests
-
-    mscan = scan_manifests(root, all_sdk_names)
     seen_ids: set[str] = set()
     detected: list[ProviderSpec] = []
-    for match in mscan.matches:
-        provider = sdk_to_provider.get(match.package)
-        if provider and provider.id not in seen_ids:
+    for provider in found:
+        if provider.id not in seen_ids:
             seen_ids.add(provider.id)
             detected.append(provider)
     return detected
