@@ -7,9 +7,11 @@ quietly drifting apart.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 
 from depfix.agent import FixAgent, make_fix_strategy
 from depfix.agent.tools import FixToolset
@@ -463,10 +465,14 @@ def _run_dependency_drift(
         and checkout.is_temporary
         and edits
     ):
-        from depfix.codemods.lockfile import lockfile_paths, try_refresh_javascript_lockfile
+        from depfix.codemods.lockfile import (
+            committed_lockfile_paths,
+            lockfile_paths,
+            try_refresh_javascript_lockfile,
+        )
 
         originals: dict[str, bytes] = {}
-        for lockfile in lockfile_paths(checkout.path):
+        for lockfile in committed_lockfile_paths(checkout.path):
             try:
                 relpath = lockfile.resolve().relative_to(checkout.path.resolve()).as_posix()
                 originals[relpath] = lockfile.read_bytes()
@@ -792,20 +798,27 @@ def _run_once(
             )
             bumped_any = True
         if bumped_any and settings.lockfile_regenerate and checkout.is_temporary:
-            from depfix.codemods.lockfile import lockfile_paths, try_regenerate_lockfile
+            from depfix.codemods.lockfile import committed_lockfile_paths, try_regenerate_lockfile
 
+            # Record each committed lockfile's base before regenerating, so the
+            # edit diffs against what the repository has.
+            lock_bases: dict[Path, bytes] = {}
+            for lockfile in committed_lockfile_paths(checkout.path):
+                with contextlib.suppress(OSError):
+                    lock_bases[lockfile] = lockfile.read_bytes()
             ok, message = try_regenerate_lockfile(
                 checkout.path,
                 timeout=settings.verify_install_timeout,
                 ignore_scripts=settings.verify_ignore_scripts,
             )
             if ok:
-                for lockfile in lockfile_paths(checkout.path):
+                for lockfile, base in lock_bases.items():
                     relpath = lockfile.relative_to(checkout.path).as_posix()
                     try:
                         content = lockfile.read_text(encoding="utf-8")
-                    except UnicodeDecodeError:
+                    except (OSError, UnicodeDecodeError):
                         continue  # binary bun.lockb cannot be represented as a FileEdit
+                    lockfile.write_bytes(base)
                     edit = editor.write_fix(relpath, content, confidence=1.0, usages_fixed=0)
                     if edit.changed:
                         edit = dataclasses.replace(

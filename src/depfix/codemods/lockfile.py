@@ -642,3 +642,28 @@ def lockfile_paths(root: Path) -> list[Path]:
         for path in root.rglob("*")
         if path.is_file() and path.name in names and "node_modules" not in path.parts
     ]
+
+
+def committed_lockfile_paths(root: Path) -> list[Path]:
+    """``lockfile_paths`` limited to files the repository's git index tracks.
+
+    Verification runs ``npm install`` in the checkout before the drift and
+    upgrade paths refresh lockfiles, and that install can create a lockfile
+    the repository never committed. Such a file is not part of the change.
+    Outside a git checkout every lockfile counts.
+    """
+    import subprocess  # nosec B404 - fixed argv, no shell
+
+    paths = lockfile_paths(root)
+    try:
+        listed = subprocess.run(  # nosec B603 B607 - fixed argv, no shell
+            ["git", "-C", str(root), "ls-files", "-z"],
+            capture_output=True,
+            check=True,
+            timeout=30,
+        ).stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return paths
+    tracked = {name for name in listed.split("\0") if name}
+    resolved_root = root.resolve()
+    return [p for p in paths if p.resolve().relative_to(resolved_root).as_posix() in tracked]
