@@ -257,3 +257,17 @@ def test_every_sdk_package_gets_a_registry_feed(tmp_path: Path) -> None:
 
     assert (SourceKind.RUBYGEMS_DIST_TAG, "twilio-ruby") in feeds
     assert len([f for f in provider.feeds if f.kind is SourceKind.NPM_DIST_TAG]) == 1
+
+
+def test_package_json_bump_is_a_one_line_diff(tmp_path: Path) -> None:
+    from depfix.codemods.lockfile import build_upgrade_manifest_bumps
+
+    original = (
+        '{\n  "name": "app",\n  "scripts": {\n    "start": "node ."\n  },\n'
+        '  "dependencies": {\n    "openai": "6.49.0",\n    "express": "^4.18.2"\n  }\n}\n'
+    )
+    (tmp_path / "package.json").write_text(original)
+
+    (bump,) = build_upgrade_manifest_bumps(tmp_path, "openai", "7.65.0").bumps
+
+    assert bump.fixed_content == original.replace('"6.49.0"', '"7.65.0"')

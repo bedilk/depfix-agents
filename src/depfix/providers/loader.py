@@ -98,10 +98,16 @@ def _with_registry_feeds(
 ) -> tuple[FeedSpec, ...]:
     """Add a registry version feed for every SDK package that has none.
 
+    Only for providers that already track registry versions for some SDK.
+
     Version drift is detected from these feeds. Without one, a declared SDK
     (e.g. a gem listed under ``sdk_packages`` but never given a
     ``rubygems_dist_tag`` feed) is scanned but never bumped.
     """
+    registry_kinds = {kind for kind, _ in _REGISTRY_FEEDS.values()}
+    if not any(f.kind in registry_kinds for f in feeds):
+        # The provider tracks versions some other way (or not at all).
+        return feeds
     have = {(f.kind, str(f.config.get("package") or f.config.get("gem") or "")) for f in feeds}
     extra: list[FeedSpec] = []
     for sdk in sdk_packages:
