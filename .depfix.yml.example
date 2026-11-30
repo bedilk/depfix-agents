@@ -67,7 +67,34 @@ paths:
 # Dedupe keys or provider-id globs to permanently skip for this repo, e.g.
 # a breaking change this repo has deliberately decided not to migrate.
 # Checked against both the change's dedupe_key and its provider_id.
+# An entry is either a string (provider-id glob or change dedupe key) or a
+# dependency rule with optional version globs. `@depfix ignore this ...`
+# comments on a depfix PR add entries here for you.
 ignore: []
 # ignore:
 #   - some-dedupe-key-from-a-breaking-change
 #   - anthropic*
+#   - dependency: openai          # every version
+#   - dependency: stripe
+#     versions: ["17.*"]          # skip the 17.x line
+
+# How often a scheduled run proposes new updates: daily (default), weekly
+# (on `day`) or monthly (the 1st). Your workflow's cron decides when depfix
+# can run; this decides which of those runs do new work. Manual runs, comment
+# commands and rebases always proceed.
+# schedule:
+#   interval: weekly
+#   day: monday
+
+# Added to every depfix PR. `reviewers` accepts users and org/team slugs.
+# labels: [dependencies]
+# reviewers: [alice, my-org/platform]
+# assignees: [bob]
+
+# Version bumps whose dependency matches `patterns` share one PR per group.
+# `update_types` limits which moves are grouped (default: all); a major bump
+# left out of a group gets its own PR.
+# groups:
+#   aws:
+#     patterns: ["@aws-sdk/*"]
+#     update_types: [minor, patch]

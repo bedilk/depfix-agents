@@ -45,8 +45,10 @@ import contextlib
 import dataclasses
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from uuid import uuid4
 
+import httpx
 from sqlalchemy.orm import Session
 
 from depfix.apply.models import EditVerdict, FileEdit
@@ -74,6 +76,20 @@ from depfix.gh import (
     pr_title_for,
 )
 from depfix.gh.branch import branch_name_for_key
+from depfix.gh.lifecycle import (
+    REQUESTED_REBASES,
+    REQUESTED_RECREATES,
+    BumpMember,
+    OpenPr,
+    PrMeta,
+    PullRequests,
+    bump_branch_name,
+    group_branch_name,
+    manifest_ecosystem,
+    should_push,
+    superseded_by,
+    with_trailer,
+)
 from depfix.gh.pr import build_upgrade_pr_body
 from depfix.obs.cost import CostLedger
 from depfix.obs.logging import log_context
@@ -118,6 +134,22 @@ logger = logging.getLogger(__name__)
 _NO_WORK_STATUSES = frozenset(
     {AttemptStatus.NO_CALL_SITES, AttemptStatus.VERSION_NOT_AFFECTED, AttemptStatus.REPORT_ONLY}
 )
+
+
+@dataclass
+class _GroupMember:
+    """A bump held back to be published in its group's single PR."""
+
+    outcome: ChangeOutcome
+    meta: PrMeta
+    title: str
+    notes: list[str]
+    edits: list[FileEdit]
+    draft: bool
+    labels: list[str]
+    dedupe_keys: tuple[str, ...]
+    base_branch: str
+    installation_id: int
 
 
 def _major_gap(change: BreakingChange) -> int:
@@ -206,6 +238,12 @@ class Orchestrator:
         # still gets its own call, while the common case (N changes, same repo)
         # costs exactly one LLM call instead of N.
         self._mapper_cache: dict[tuple[str, str, str], list[BreakingChange]] = {}
+        # Per repo run: open depfix PRs (with their lifecycle trailers), and
+        # grouped bumps waiting to be published together at the end.
+        self._open_depfix_prs: list[OpenPr] = []
+        self._group_buffer: dict[str, list[_GroupMember]] = {}
+        # PR numbers someone asked depfix to rebase (``@depfix rebase``).
+        self._rebase_requested: set[int] = set()
 
     def run(self, repo_full_names: list[str], changes: list[BreakingChange]) -> OrchestratorOutcome:
         """Process every ``(repo, change)`` pair for this run.
@@ -336,6 +374,21 @@ class Orchestrator:
             return RepoOutcome(repo_full_name=repo_full_name, error=str(exc))
         logger.info("repo %s: base=%s sha=%s", repo_full_name, base_branch, current_ref_sha[:12])
         open_pr_count = sum(1 for pr in open_prs if pr.head_branch.startswith(BRANCH_PREFIX))
+        self._group_buffer = {}
+        self._open_depfix_prs = []
+        if should_inspect_prs and open_pr_count:
+            try:
+                with self._pull_requests(owner, name, installation.id, write=False) as prs:
+                    self._open_depfix_prs = [
+                        pr for pr in prs.list_open(base=base_branch) if pr.is_depfix
+                    ]
+            except (GitHubAppError, httpx.HTTPError) as exc:
+                logger.warning("could not read open PRs for %s: %s", repo_full_name, exc)
+        # A dependency that already has an open depfix PR is updated in place,
+        # so it doesn't count against the open-PR cap.
+        packages_with_prs = {
+            m.package for pr in self._open_depfix_prs if pr.meta for m in pr.meta.members
+        }
 
         with session_scope() as session:
             upsert_repo(
@@ -378,7 +431,7 @@ class Orchestrator:
                 known_provider_ids=self._known_provider_ids,
                 attempt=attempts.get(c.dedupe_key),
                 current_ref_sha=current_ref_sha,
-                open_pr_count=open_pr_count,
+                open_pr_count=0 if c.package in packages_with_prs else open_pr_count,
                 changes_processed_this_run=changes_processed,
                 settings=self._settings,
                 force=self._force,
@@ -490,7 +543,7 @@ class Orchestrator:
                 known_provider_ids=self._known_provider_ids,
                 attempt=attempt,
                 current_ref_sha=current_ref_sha,
-                open_pr_count=open_pr_count,
+                open_pr_count=0 if change.package in packages_with_prs else open_pr_count,
                 changes_processed_this_run=changes_processed,
                 settings=self._settings,
                 force=self._force,
@@ -568,6 +621,9 @@ class Orchestrator:
                         status=AttemptStatus.NO_CALL_SITES,
                         ref_sha=current_ref_sha,
                     )
+
+        if self._group_buffer:
+            self._publish_groups(owner, name, repo_full_name, repo_config)
 
         return RepoOutcome(
             repo_full_name=repo_full_name, changes=change_outcomes, open_pr_count=open_pr_count
@@ -1336,6 +1392,52 @@ class Orchestrator:
                     outcome.detail = detail
                     return outcome
 
+                draft = (
+                    repo_config.draft_pr
+                    or _is_major_dependency_review(change, self._settings)
+                    or fix_service_result.cross_major_drift
+                    or (
+                        self._settings.draft_code_changes
+                        and change.kind is not ChangeKind.DEPENDENCY_VERSION_BUMP
+                    )
+                )
+                group = (
+                    repo_config.group_for(change.package, change.old_version, change.new_version)
+                    if change.kind is ChangeKind.DEPENDENCY_VERSION_BUMP
+                    else None
+                )
+                if group is not None:
+                    # Published with the rest of its group once the repo is done.
+                    meta = dataclasses.replace(
+                        _meta_for_change(change, committable), group=group.name
+                    )
+                    self._group_buffer.setdefault(f"{meta.ecosystem}/{group.name}", []).append(
+                        _GroupMember(
+                            outcome=outcome,
+                            meta=meta,
+                            title=pr_title_for(change),
+                            notes=[
+                                build_pr_body(
+                                    change,
+                                    fix_result,
+                                    edits=committable,
+                                    drift_review=_is_major_dependency_review(
+                                        change, self._settings
+                                    ),
+                                )
+                            ],
+                            edits=committable,
+                            draft=draft,
+                            labels=[f"depfix:confidence={fix_result.confidence.value}"],
+                            dedupe_keys=(change.dedupe_key,),
+                            base_branch=base_branch,
+                            installation_id=installation_id,
+                        )
+                    )
+                    outcome.attempt_status = AttemptStatus.FIXED_NO_PR
+                    outcome.detail = f"queued for the {group.name} group PR"
+                    return outcome
+
                 pr = self._open_pr(
                     owner=owner,
                     name=name,
@@ -1345,17 +1447,10 @@ class Orchestrator:
                     fix_result=fix_result,
                     edits=committable,
                     drift_review=_is_major_dependency_review(change, self._settings),
-                    draft=(
-                        repo_config.draft_pr
-                        or _is_major_dependency_review(change, self._settings)
-                        or fix_service_result.cross_major_drift
-                        or (
-                            self._settings.draft_code_changes
-                            and change.kind is not ChangeKind.DEPENDENCY_VERSION_BUMP
-                        )
-                    ),
+                    draft=draft,
                     escalated=fix_service_result.escalated,
                     plan_digest=plan_digest,
+                    repo_config=repo_config,
                 )
                 # Bound for the rest of this change's log lines -- e.g. the
                 # ledger writes below -- now that a PR actually exists to
@@ -1671,55 +1766,45 @@ class Orchestrator:
         result,
         draft,
         plan_digest: str = "",
+        repo_config: RepoConfig | None = None,
     ) -> PullRequest:
-        write_token = self._gh_auth.installation_token(
-            installation_id,
-            repositories=(name,),
-            permissions={"contents": "write", "pull_requests": "write"},
-        )
-        head_branch = branch_name_for_key(plan.dedupe_key)
-        with BranchWriter(
-            write_token.token, owner, name, api_url=self._settings.github_api_url
-        ) as writer:
-            writer.commit_edits(
-                branch=head_branch,
-                base_branch=base_branch,
-                message=(
-                    f"depfix: upgrade {plan.package} "
-                    f"{plan.installed_version or '?'} -> {plan.target_version}"
+        labels = ["depfix:upgrade", f"depfix:confidence={result.confidence.value}"]
+        if any(n.reachable for n in plan.removals):
+            labels.append("depfix:api-removal")
+        code = any(st.kind == StepKind.SOURCE for st in result.steps)
+        meta = PrMeta(
+            ecosystem=manifest_ecosystem(e.relpath for e in result.committable),
+            members=(
+                BumpMember(
+                    plan.package,
+                    plan.installed_version or "",
+                    plan.target_version,
+                    plan.provider_id,
                 ),
-                edits=result.committable,
-            )
-
-        pr = open_pull_request(
+            ),
+            code_changes=code,
+        )
+        return self._publish(
             owner=owner,
-            repo=name,
-            token=write_token.token,
-            head_branch=head_branch,
+            name=name,
+            installation_id=installation_id,
             base_branch=base_branch,
+            meta=meta,
             title=plan.title,
             body=build_upgrade_pr_body(
                 PlanArtifact.from_upgrade(f"{owner}/{name}", "", result),
                 plan_digest=plan_digest,
             ),
+            edits=result.committable,
+            commit_message=(
+                f"depfix: upgrade {plan.package} "
+                f"{plan.installed_version or '?'} -> {plan.target_version}"
+            ),
             draft=draft,
-            api_url=self._settings.github_api_url,
-        )
-
-        from depfix.gh import apply_pr_labels
-
-        labels = ["depfix:upgrade", f"depfix:confidence={result.confidence.value}"]
-        if any(n.reachable for n in plan.removals):
-            labels.append("depfix:api-removal")
-        apply_pr_labels(
-            owner=owner,
-            repo=name,
-            pr_number=pr.number,
             labels=labels,
-            token=write_token.token,
-            api_url=self._settings.github_api_url,
+            fallback_branch=branch_name_for_key(plan.dedupe_key),
+            repo_config=repo_config,
         )
-        return pr
 
     def _replay_upgrade(self, checkout, scan, plan, artifact) -> UpgradeResult:
         """Write a reviewed artifact's edits back verbatim. No model is called."""
@@ -1875,6 +1960,7 @@ class Orchestrator:
                 base_branch=base_branch,
                 plan=plan,
                 result=result,
+                repo_config=repo_config,
                 draft=(
                     repo_config.draft_pr
                     or plan.needs_draft
@@ -2062,54 +2148,283 @@ class Orchestrator:
         escalated: bool = False,
         plan_digest: str = "",
         drift_review: bool = False,
+        repo_config: RepoConfig | None = None,
     ) -> PullRequest:
-        write_token = self._gh_auth.installation_token(
-            installation_id,
-            repositories=(name,),
-            permissions={"contents": "write", "pull_requests": "write"},
-        )
-        head_branch = branch_name_for(change)
-        with BranchWriter(
-            write_token.token, owner, name, api_url=self._settings.github_api_url
-        ) as writer:
-            writer.commit_edits(
-                branch=head_branch,
-                base_branch=base_branch,
-                message=f"depfix: migrate {change.old_api} -> {change.replacement}",
-                edits=edits,
-            )
         confidence_floor = ConfidenceTier(self._settings.draft_below_confidence)
         # A plain version bump opens ready for review, like Dependabot's, even
         # when the repo has no tests to raise its confidence; majors and code
         # rewrites still arrive here with ``draft`` already set.
         plain_bump = change.kind is ChangeKind.DEPENDENCY_VERSION_BUMP
         auto_draft = not plain_bump and not fix_result.confidence.at_least(confidence_floor)
-        pr = open_pull_request(
+        body = build_pr_body(
+            change,
+            fix_result,
+            edits=edits,
+            escalated=escalated,
+            plan_digest=plan_digest,
+            drift_review=drift_review,
+        )
+        return self._publish(
             owner=owner,
-            repo=name,
-            token=write_token.token,
-            head_branch=head_branch,
+            name=name,
+            installation_id=installation_id,
             base_branch=base_branch,
+            meta=_meta_for_change(change, edits),
             title=pr_title_for(change),
-            body=build_pr_body(
-                change,
-                fix_result,
-                edits=edits,
-                escalated=escalated,
-                plan_digest=plan_digest,
-                drift_review=drift_review,
+            body=body,
+            edits=edits,
+            commit_message=(
+                pr_title_for(change)
+                if plain_bump
+                else f"depfix: migrate {change.old_api} -> {change.replacement}"
             ),
             draft=draft or auto_draft,
-            api_url=self._settings.github_api_url,
-        )
-        from depfix.gh import apply_pr_labels
-
-        apply_pr_labels(
-            owner=owner,
-            repo=name,
-            pr_number=pr.number,
             labels=[f"depfix:confidence={fix_result.confidence.value}"],
-            token=write_token.token,
-            api_url=self._settings.github_api_url,
+            fallback_branch=branch_name_for(change),
+            repo_config=repo_config,
         )
+
+    # -- pull request lifecycle ------------------------------------------------
+
+    def _pull_requests(
+        self, owner: str, name: str, installation_id: int, *, write: bool
+    ) -> PullRequests:
+        token = self._gh_auth.installation_token(
+            installation_id,
+            repositories=(name,),
+            permissions=(
+                {"contents": "write", "pull_requests": "write"}
+                if write
+                else {"pull_requests": "read"}
+            ),
+        )
+        return PullRequests(token.token, owner, name, api_url=self._settings.github_api_url)
+
+    def _publish(
+        self,
+        *,
+        owner: str,
+        name: str,
+        installation_id: int,
+        base_branch: str,
+        meta: PrMeta,
+        title: str,
+        body: str,
+        edits: list[FileEdit],
+        commit_message: str,
+        draft: bool,
+        labels: list[str],
+        fallback_branch: str,
+        repo_config: RepoConfig | None,
+    ) -> PullRequest:
+        """Open or update the one PR for this work, Dependabot-style.
+
+        A plain bump of one dependency lives on ``depfix/<ecosystem>/<name>``:
+        a newer version rewrites that branch and PR instead of opening another,
+        an unchanged PR is only rebased when it conflicts or someone asked, and
+        older depfix PRs for the same dependency are closed as superseded.
+        """
+        if meta.group:
+            branch = group_branch_name(meta.ecosystem, meta.group)
+        elif meta.is_bump and not meta.code_changes and len(meta.members) == 1:
+            branch = bump_branch_name(meta.ecosystem, meta.members[0].package)
+        else:
+            branch = fallback_branch
+        existing = next((pr for pr in self._open_depfix_prs if pr.head_branch == branch), None)
+        body = with_trailer(body, meta)
+        token = self._gh_auth.installation_token(
+            installation_id,
+            repositories=(name,),
+            permissions={"contents": "write", "pull_requests": "write"},
+        )
+        with PullRequests(token.token, owner, name, api_url=self._settings.github_api_url) as prs:
+            foreign: list[str] = []
+            mergeable: bool | None = None
+            if existing is not None:
+                foreign = prs.foreign_commits(existing.number)
+                mergeable = prs.mergeable(existing.number)
+            push, reason = should_push(
+                existing,
+                meta,
+                mergeable=mergeable,
+                foreign_commits=foreign,
+                forced=existing is not None
+                and (
+                    existing.number in self._rebase_requested
+                    or existing.number in REQUESTED_REBASES
+                ),
+                recreate=existing is not None and existing.number in REQUESTED_RECREATES,
+            )
+            logger.info("%s: %s", branch, reason)
+            if push:
+                with BranchWriter(
+                    token.token, owner, name, api_url=self._settings.github_api_url
+                ) as writer:
+                    writer.commit_edits(
+                        branch=branch,
+                        base_branch=base_branch,
+                        message=commit_message,
+                        edits=edits,
+                    )
+            if existing is not None:
+                if push:
+                    prs.update(existing.number, title=title, body=body)
+                pr = PullRequest(
+                    number=existing.number,
+                    html_url=existing.html_url,
+                    head_branch=branch,
+                    base_branch=base_branch,
+                    already_existed=True,
+                )
+                existing.meta, existing.body, existing.title = meta, body, title
+            else:
+                pr = open_pull_request(
+                    owner=owner,
+                    repo=name,
+                    token=token.token,
+                    head_branch=branch,
+                    base_branch=base_branch,
+                    title=title,
+                    body=body,
+                    draft=draft,
+                    api_url=self._settings.github_api_url,
+                )
+                self._open_depfix_prs.append(
+                    OpenPr(
+                        number=pr.number,
+                        head_branch=branch,
+                        base_branch=base_branch,
+                        title=title,
+                        body=body,
+                        html_url=pr.html_url,
+                        draft=draft,
+                        meta=meta,
+                    )
+                )
+                if repo_config is not None:
+                    prs.request_reviewers(pr.number, repo_config.reviewers)
+                    prs.add_assignees(pr.number, repo_config.assignees)
+            extra = list(repo_config.labels) if repo_config is not None else []
+            prs.add_labels(pr.number, [*labels, *extra])
+
+            for old in superseded_by(self._open_depfix_prs, keep_branch=branch, meta=meta):
+                try:
+                    prs.close_pr(
+                        old.number,
+                        f"Superseded by #{pr.number}, which updates the same dependency.",
+                        delete_branch=old.head_branch,
+                    )
+                    self._open_depfix_prs.remove(old)
+                except GitHubAppError as exc:
+                    logger.warning("could not close superseded #%d: %s", old.number, exc)
         return pr
+
+    def _publish_groups(
+        self, owner: str, name: str, repo_full_name: str, repo_config: RepoConfig
+    ) -> None:
+        """One PR per configured group, from the bumps buffered this run."""
+        from depfix.gh.groups import merge_edits
+
+        buffer, self._group_buffer = self._group_buffer, {}
+        for group, members in buffer.items():
+            merged = merge_edits([m.edits for m in members])
+            if merged is None or len(members) == 1:
+                if merged is None:
+                    logger.warning(
+                        "group %s: members edit the same lines; opening them separately", group
+                    )
+                for member in members:
+                    self._publish_member(owner, name, repo_full_name, repo_config, [member], None)
+                continue
+            self._publish_member(owner, name, repo_full_name, repo_config, members, merged)
+
+    def _publish_member(
+        self,
+        owner: str,
+        name: str,
+        repo_full_name: str,
+        repo_config: RepoConfig,
+        members: list[_GroupMember],
+        merged: list[FileEdit] | None,
+    ) -> None:
+        first = members[0]
+        if merged is None:
+            meta = dataclasses.replace(first.meta, group="")
+            title, edits = first.title, first.edits
+            body = "\n".join(first.notes)
+        else:
+            meta = PrMeta(
+                ecosystem=first.meta.ecosystem,
+                members=tuple(m for member in members for m in member.meta.members),
+                group=first.meta.group,
+            )
+            title = (
+                f"depfix: bump the {first.meta.group} group "
+                f"({len(meta.members)} update{'s' if len(meta.members) != 1 else ''})"
+            )
+            rows = [
+                f"| `{m.package}` | {m.from_version or '?'} | {m.to_version} |"
+                for m in meta.members
+            ]
+            body = "\n".join(
+                [
+                    f"Updates the **{first.meta.group}** group.",
+                    "",
+                    "| Dependency | From | To |",
+                    "|---|---|---|",
+                    *rows,
+                    "",
+                    *[note for member in members for note in member.notes],
+                ]
+            )
+            edits = merged
+        try:
+            pr = self._publish(
+                owner=owner,
+                name=name,
+                installation_id=first.installation_id,
+                base_branch=first.base_branch,
+                meta=meta,
+                title=title,
+                body=body,
+                edits=edits,
+                commit_message=title,
+                draft=any(m.draft for m in members),
+                labels=sorted({label for m in members for label in m.labels}),
+                fallback_branch=group_branch_name(meta.ecosystem, meta.group or "deps"),
+                repo_config=repo_config,
+            )
+        except Exception as exc:
+            logger.exception("publishing %s failed", title)
+            for member in members:
+                member.outcome.attempt_status = AttemptStatus.FAILED
+                member.outcome.detail = str(exc)
+            return
+        with session_scope() as session:
+            for member in members:
+                member.outcome.attempt_status = AttemptStatus.PR_OPENED
+                member.outcome.pr_url = pr.html_url
+                for key in member.dedupe_keys:
+                    record_change_attempt(
+                        session,
+                        repo_id=repo_full_name,
+                        dedupe_key=key,
+                        status=AttemptStatus.PR_OPENED,
+                    )
+
+
+def _meta_for_change(change: BreakingChange, edits: list[FileEdit]) -> PrMeta:
+    is_bump = change.kind is ChangeKind.DEPENDENCY_VERSION_BUMP
+    return PrMeta(
+        ecosystem=manifest_ecosystem(e.relpath for e in edits),
+        members=(
+            (
+                BumpMember(
+                    change.package, change.old_version, change.new_version, change.provider_id
+                ),
+            )
+            if change.package
+            else ()
+        ),
+        code_changes=not is_bump,
+    )

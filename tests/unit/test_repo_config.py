@@ -150,13 +150,13 @@ def test_non_positive_max_changes_per_run_is_rejected(bad_value: str) -> None:
         parse_repo_config(f"version: 1\nmax_changes_per_run: {bad_value}\n")
 
 
-def test_ignore_must_be_a_list_of_non_empty_strings() -> None:
-    with pytest.raises(RepoConfigError, match=r"ignore.*list of non-empty strings"):
+def test_ignore_must_be_a_list() -> None:
+    with pytest.raises(RepoConfigError, match=r"ignore.*must be a list"):
         parse_repo_config("version: 1\nignore: not-a-list\n")
 
 
 def test_ignore_rejects_empty_string_entries() -> None:
-    with pytest.raises(RepoConfigError, match=r"ignore.*list of non-empty strings"):
+    with pytest.raises(RepoConfigError, match=r"ignore\[0\].*string or a mapping"):
         parse_repo_config("version: 1\nignore:\n  - ''\n")
 
 

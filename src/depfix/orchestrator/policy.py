@@ -116,6 +116,8 @@ def decide(
     # -- tenant instructions: never bypassable ------------------------------
     if repo_config.is_ignored(provider_id=change.provider_id, dedupe_key=change.dedupe_key):
         return SkipReason.TENANT_IGNORED
+    if change.package and repo_config.ignores_version(change.package, change.new_version):
+        return SkipReason.TENANT_IGNORED
     if not repo_config.enabled:
         return SkipReason.PIPELINE_DISABLED
     if not repo_config.providers.allows(change.provider_id):

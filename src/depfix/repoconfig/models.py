@@ -10,6 +10,7 @@ rather than silently disabling the repo or silently allowing everything.
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import re
 from functools import lru_cache
 
@@ -102,6 +103,75 @@ class PathFilter:
         return any(glob_match(relpath, pattern) for pattern in self.include)
 
 
+_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+@dataclasses.dataclass(frozen=True)
+class Schedule:
+    """How often scheduled runs act (``.depfix.yml`` ``schedule``).
+
+    A workflow's cron decides when depfix *can* run; this decides on which of
+    those runs it does work. Manual runs and comment commands always act.
+    """
+
+    interval: str = "daily"  # daily | weekly | monthly
+    day: str = "monday"  # weekly only
+
+    def is_due(self, when: datetime.date) -> bool:
+        if self.interval == "weekly":
+            return _WEEKDAYS[when.weekday()] == self.day
+        if self.interval == "monthly":
+            return when.day == 1
+        return True
+
+
+@dataclasses.dataclass(frozen=True)
+class IgnoreRule:
+    """``ignore: [{dependency: openai, versions: ["7.*"]}]`` -- skip some or
+    all versions of one dependency. No ``versions`` means every version."""
+
+    dependency: str
+    versions: tuple[str, ...] = ()
+
+    def matches(self, package: str, version: str) -> bool:
+        if not glob_match(package, self.dependency):
+            return False
+        return not self.versions or any(glob_match(version, v) for v in self.versions)
+
+
+_UPDATE_TYPES = ("major", "minor", "patch")
+
+
+@dataclasses.dataclass(frozen=True)
+class GroupRule:
+    """``groups: {aws: {patterns: ["@aws-sdk/*"], update_types: [minor, patch]}}``
+    -- dependencies matching ``patterns`` share one pull request."""
+
+    name: str
+    patterns: tuple[str, ...]
+    exclude_patterns: tuple[str, ...] = ()
+    update_types: tuple[str, ...] = _UPDATE_TYPES
+
+    def matches(self, package: str, update_type: str) -> bool:
+        if any(glob_match(package, p) for p in self.exclude_patterns):
+            return False
+        return update_type in self.update_types and any(
+            glob_match(package, p) for p in self.patterns
+        )
+
+
+def update_type(old: str, new: str) -> str:
+    """``major`` / ``minor`` / ``patch`` for a version move (major when unknown)."""
+    a = [int(x) for x in re.findall(r"\d+", old)[:3]]
+    b = [int(x) for x in re.findall(r"\d+", new)[:3]]
+    if not a or not b:
+        return "major"
+    a, b = [*a, 0, 0, 0][:3], [*b, 0, 0, 0][:3]
+    if a[0] != b[0]:
+        return "major"
+    return "minor" if a[1] != b[1] else "patch"
+
+
 @dataclasses.dataclass(frozen=True)
 class RepoConfig:
     """Parsed, validated contents of one repo's ``.depfix.yml``."""
@@ -119,6 +189,19 @@ class RepoConfig:
     triage_rules: tuple = ()
     group_prs_by: str = "provider"
     max_repo_mb: int | None = None
+    ignore_rules: tuple[IgnoreRule, ...] = ()
+    schedule: Schedule = dataclasses.field(default_factory=Schedule)
+    labels: tuple[str, ...] = ()
+    reviewers: tuple[str, ...] = ()
+    assignees: tuple[str, ...] = ()
+    groups: tuple[GroupRule, ...] = ()
+
+    def ignores_version(self, package: str, version: str) -> bool:
+        return any(rule.matches(package, version) for rule in self.ignore_rules)
+
+    def group_for(self, package: str, old: str, new: str) -> GroupRule | None:
+        kind = update_type(old, new)
+        return next((g for g in self.groups if g.matches(package, kind)), None)
 
     def is_ignored(self, *, provider_id: str, dedupe_key: str) -> bool:
         """Tenant instructions: an unconditional skip list matched against
