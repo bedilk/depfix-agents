@@ -2484,6 +2484,13 @@ def _cmd_ci(args: argparse.Namespace) -> int:
     if args.dry_run:
         console.print("[dim]--dry-run: stopping after plan; no branches or PRs written.[/dim]")
         return worst
+    from depfix.orchestrator.plan import PlanArtifact
+
+    if not PlanArtifact.plans_for_repo(repo, directory=settings.plan_dir):
+        # Everything was up to date, ignored or skipped: a normal outcome for
+        # a scheduled run, not an error.
+        console.print("[dim]Nothing to apply: no updates were planned this run.[/dim]")
+        return worst
     return max(worst, stage(["apply", repo, *flags]))
 
 
