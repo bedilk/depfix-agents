@@ -669,14 +669,53 @@ def _ci_setup(monkeypatch, tmp_path, *, token="ghs_x", scan_rc=None):
         return (scan_rc or {}).get(providers[0], 0) if args.command == "scan" else 0
 
     monkeypatch.setattr(cli, "_dispatch", fake_dispatch)
+    from depfix.core import pr_maintenance
+    from depfix.orchestrator.plan import PlanArtifact
+
+    def fake_maintain(**kwargs):
+        calls.append(["maintain"])
+        return pr_maintenance.MaintenanceResult()
+
+    monkeypatch.setattr(pr_maintenance, "maintain_pull_requests", fake_maintain)
+    monkeypatch.setattr(
+        PlanArtifact, "plans_for_repo", classmethod(lambda cls, repo, directory=None: [object()])
+    )
     return calls
+
+
+def test_ci_with_nothing_planned_does_not_apply(monkeypatch, tmp_path) -> None:
+    from depfix.orchestrator.plan import PlanArtifact
+
+    calls = _ci_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        PlanArtifact, "plans_for_repo", classmethod(lambda cls, repo, directory=None: [])
+    )
+    assert cli._cmd_ci(build_parser().parse_args(["ci", "--path", str(tmp_path)])) == 0
+    assert calls == [["maintain"], ["scan", "openai"], ["plan", "openai"]]
+
+
+def test_ci_scheduled_run_outside_schedule_only_maintains(monkeypatch, tmp_path) -> None:
+    calls = _ci_setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
+    (tmp_path / ".depfix.yml").write_text("version: 1\nschedule: monthly\n")
+    monkeypatch.setattr(
+        cli,
+        "datetime",
+        type(
+            "D",
+            (),
+            {"now": staticmethod(lambda tz=None: __import__("datetime").datetime(2026, 12, 2))},
+        ),
+    )
+    assert cli._cmd_ci(build_parser().parse_args(["ci", "--path", str(tmp_path)])) == 0
+    assert calls == [["maintain"]]
 
 
 def test_ci_detects_providers_then_scans_plans_and_applies(monkeypatch, tmp_path) -> None:
     calls = _ci_setup(monkeypatch, tmp_path)
     args = build_parser().parse_args(["ci", "--path", str(tmp_path)])
     assert cli._cmd_ci(args) == 0
-    assert calls == [["scan", "openai"], ["plan", "openai"], ["apply", "openai"]]
+    assert calls == [["maintain"], ["scan", "openai"], ["plan", "openai"], ["apply", "openai"]]
 
 
 def test_ci_dry_run_never_applies(monkeypatch, tmp_path) -> None:
@@ -701,7 +740,7 @@ def test_ci_without_tracked_dependencies_is_a_clean_no_op(monkeypatch, tmp_path)
     calls = _ci_setup(monkeypatch, tmp_path)
     (tmp_path / "package.json").write_text('{"dependencies": {"left-pad": "1.0.0"}}')
     assert cli._cmd_ci(build_parser().parse_args(["ci", "--path", str(tmp_path)])) == 0
-    assert calls == []
+    assert calls == [["maintain"]]
 
 
 def test_ci_without_github_credentials_fails_before_scanning(monkeypatch, tmp_path) -> None:
