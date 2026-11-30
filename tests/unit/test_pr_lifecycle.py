@@ -390,3 +390,18 @@ def test_stale_pr_closed_from_checkout(tmp_path: Path, monkeypatch: pytest.Monke
 
     assert result.closed and "already at 7.70.0" in result.closed[0]
     assert ("PATCH", "/pulls/4", {"state": "closed"}) in fake.calls
+
+
+def test_legacy_pr_recognised_by_title_and_superseded() -> None:
+    legacy = OpenPr.from_api(
+        {
+            "number": 2,
+            "title": "depfix: bump openai from 6.49.0 to 7.65.0",
+            "body": "<!-- depfix:v1 change=abc -->",
+            "head": {"ref": "depfix/3ded4ac8f8c5", "repo": {"full_name": "o/r"}},
+            "base": {"ref": "main", "repo": {"full_name": "o/r"}},
+        }
+    )
+    assert [
+        p.number for p in superseded_by([legacy], keep_branch="depfix/npm/openai", meta=_meta())
+    ] == [2]

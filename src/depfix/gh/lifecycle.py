@@ -207,12 +207,24 @@ class OpenPr:
             draft=bool(item.get("draft")),
             same_repo=head_repo is None or head_repo == base_repo,
             labels=tuple(str(lb.get("name")) for lb in item.get("labels") or []),
-            meta=PrMeta.parse(body),
+            meta=PrMeta.parse(body) or _legacy_meta(str(item.get("title") or "")),
         )
 
     @property
     def is_depfix(self) -> bool:
         return self.same_repo and self.head_branch.startswith(BRANCH_PREFIX)
+
+
+_LEGACY_TITLE = re.compile(r"^depfix: bump (\S+) from (\S+) to (\S+)$")
+
+
+def _legacy_meta(title: str) -> PrMeta | None:
+    """PRs opened before the trailer existed: recognise a bump by its title.
+    The ecosystem is unknown (``""``) and matches any."""
+    match = _LEGACY_TITLE.match(title.strip())
+    if match is None:
+        return None
+    return PrMeta(ecosystem="", members=(BumpMember(*match.groups()),))
 
 
 class PullRequests:
@@ -454,7 +466,7 @@ def superseded_by(prs: Iterable[OpenPr], *, keep_branch: str, meta: PrMeta) -> l
             continue
         if pr.meta.code_changes:
             continue
-        theirs = {(pr.meta.ecosystem, m.package) for m in pr.meta.members}
+        theirs = {(pr.meta.ecosystem or meta.ecosystem, m.package) for m in pr.meta.members}
         if theirs and theirs <= packages:
             out.append(pr)
     return out
