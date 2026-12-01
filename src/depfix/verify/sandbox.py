@@ -17,6 +17,7 @@ import os
 import signal
 import subprocess
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -111,6 +112,95 @@ def _kill_process_group(proc: subprocess.Popen) -> None:
         os.killpg(pgid, signal.SIGKILL)
 
 
+#: Commands that fetch dependencies and so need the network inside a container.
+#: Everything else -- tests, typecheckers, builds, the app itself -- runs with
+#: no network at all.
+_NETWORK_COMMANDS = {
+    "npm": {"install", "ci", "i", "add", "update"},
+    "yarn": {"install", "add", "up", "upgrade", ""},
+    "pnpm": {"install", "i", "add", "update", "fetch"},
+    "bun": {"install", "add"},
+    "corepack": {"enable", "prepare", "install"},
+    "pip": {"install", "download"},
+    "uv": {"sync", "pip", "lock"},
+    "poetry": {"install", "lock", "update"},
+    "pipenv": {"install", "lock", "sync"},
+    "bundle": {"install", "lock", "update"},
+    "bundler": {"install", "lock", "update"},
+    "gem": {"install"},
+    "go": {"mod", "get"},
+}
+
+
+def needs_network(argv: tuple[str, ...]) -> bool:
+    """Whether a sandboxed command is a dependency fetch."""
+    words = [Path(a).name for a in argv]
+    for i, word in enumerate(words):
+        if word in ("python", "python3") or word.startswith("python3."):
+            continue
+        if word == "-m":
+            continue
+        if word in _NETWORK_COMMANDS:
+            sub = next((w for w in words[i + 1 :] if not w.startswith("-")), "")
+            return sub in _NETWORK_COMMANDS[word]
+        if not word.startswith("-"):
+            return False
+    return False
+
+
+def container_argv(
+    argv: tuple[str, ...],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    image: str,
+    runtime: str,
+    mount: Path,
+    timeout: float,
+    name: str = "",
+) -> tuple[str, ...]:
+    """Wrap ``argv`` in a locked-down, throwaway container.
+
+    The job directory is mounted at the same absolute path, so paths depfix
+    computed on the host (a virtualenv's python, a lockfile) still resolve.
+    Binaries outside it are called by name and come from the image.
+    """
+    name = name or f"depfix-sandbox-{uuid.uuid4().hex[:12]}"
+    mount = mount.resolve()
+    cwd = cwd.resolve()
+    if not cwd.is_relative_to(mount):
+        mount = cwd
+    program = argv[0]
+    if Path(program).is_absolute() and not Path(program).resolve().is_relative_to(mount):
+        program = Path(program).name
+    wrapped = [
+        runtime,
+        "run",
+        "--rm",
+        "--init",
+        f"--name={name}",
+        f"--network={'bridge' if needs_network(argv) else 'none'}",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--pids-limit=512",
+        "--memory=4g",
+        "--cpus=2",
+        f"--stop-timeout={max(1, int(timeout))}",
+        "--user",
+        f"{os.getuid()}:{os.getgid()}" if hasattr(os, "getuid") else "1000:1000",
+        "-v",
+        f"{mount}:{mount}",
+        "-w",
+        str(cwd),
+        "-e",
+        f"HOME={mount}",
+    ]
+    for key, value in env.items():
+        if key not in ("HOME", "PATH"):
+            wrapped += ["-e", f"{key}={value}"]
+    return (*wrapped, image, program, *argv[1:])
+
+
 def run_sandboxed(
     argv: list[str] | tuple[str, ...],
     *,
@@ -131,26 +221,29 @@ def run_sandboxed(
     ``PIP_*``, ...; see ``EcosystemSpec.env_allowlist_extra``) without the
     base allowlist growing a union of every ecosystem's needs.
 
-    If ``container_image`` is set, the command runs inside that container
-    (using ``container_runtime``: docker, podman, ...) with ``cwd`` mounted
-    at /workspace.
+    If ``container_image`` (or ``SANDBOX_CONTAINER_IMAGE``) is set, the
+    command runs in a throwaway container of that image instead (see
+    :func:`container_argv`): no capabilities, no privilege escalation,
+    resource limits, and no network unless it is a dependency install.
     """
     argv = tuple(argv)
     env = _sandboxed_env(extra_env, extra_allowlist)
 
-    # Wrap in container if requested
+    container_image = container_image or os.environ.get("SANDBOX_CONTAINER_IMAGE", "")
+    container_name = ""
     if container_image:
-        container_argv = [container_runtime, "run", "--rm"]
-        # Mount the working directory
-        abs_cwd = str(Path(cwd).resolve())
-        container_argv.extend(["-v", f"{abs_cwd}:/workspace", "-w", "/workspace"])
-        # Pass environment variables
-        for key, value in env.items():
-            container_argv.extend(["-e", f"{key}={value}"])
-        # Add the image and original command
-        container_argv.append(container_image)
-        container_argv.extend(argv)
-        argv = tuple(container_argv)
+        container_runtime = os.environ.get("SANDBOX_CONTAINER_RUNTIME", container_runtime)
+        container_name = f"depfix-sandbox-{uuid.uuid4().hex[:12]}"
+        argv = container_argv(
+            argv,
+            cwd=Path(cwd),
+            env=env,
+            image=container_image,
+            runtime=container_runtime,
+            mount=Path(os.environ.get("DEPFIX_SANDBOX_MOUNT") or cwd),
+            timeout=timeout,
+            name=container_name,
+        )
 
     start = time.monotonic() * 1000.0
     try:
@@ -177,6 +270,14 @@ def run_sandboxed(
         timed_out = False
     except subprocess.TimeoutExpired:
         _kill_process_group(proc)
+        if container_name:
+            # Killing the CLI does not stop the container it started.
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(  # nosec B603 - fixed argv
+                    [container_runtime, "kill", container_name],
+                    capture_output=True,
+                    timeout=30,
+                )
         raw_stdout, raw_stderr = proc.communicate()
         timed_out = True
 

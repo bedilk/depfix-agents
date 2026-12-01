@@ -627,3 +627,120 @@ class ChangeAttemptRow(Base):
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"ChangeAttemptRow({self.repo_id} {self.dedupe_key[:12]} {self.status})"
+
+
+# --- Hosted GitHub App ----------------------------------------------------------
+#
+# Only the hosted service (``depfix serve`` / ``worker`` / ``scheduler``) uses
+# these. Each job runs ``depfix ci`` against a fresh local database, so the
+# tables below hold the service's own bookkeeping: who installed the App, which
+# repositories it may touch, the job queue, and what each installation spent.
+
+
+class AppInstallationRow(Base):
+    """One installation of the depfix GitHub App on a user or organization."""
+
+    __tablename__ = "app_installation"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    account_login: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    account_type: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    suspended: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    removed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    #: Per-installation monthly model budget; None uses HOSTED_MONTHLY_BUDGET_USD.
+    monthly_budget_usd: Mapped[float | None] = mapped_column(Float, default=None)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
+class AppRepoRow(Base):
+    """A repository an installation granted the App access to."""
+
+    __tablename__ = "app_repo"
+    __table_args__ = (UniqueConstraint("full_name", name="uq_app_repo_full_name"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    installation_id: Mapped[int] = mapped_column(
+        ForeignKey("app_installation.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    full_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    #: Comma-separated provider ids detected in the repo's manifests on its last run.
+    providers: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    #: Comma-separated ``ecosystem:package`` SDKs those providers track, for fan-out.
+    packages: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+
+class JobStatus(enum.StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+
+
+class JobRow(Base):
+    """One unit of hosted work: run depfix for one repository."""
+
+    __tablename__ = "job"
+    __table_args__ = (
+        Index("ix_job_status_run_after", "status", "run_after"),
+        Index("ix_job_dedupe_key", "dedupe_key"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    installation_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    repo_full_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    #: Why the job exists: schedule, push, issue_comment, installation, feed.
+    trigger: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    dedupe_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default=JobStatus.QUEUED)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    run_after: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+    worker_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    cost_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    prs_opened: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+
+
+class WebhookDeliveryRow(Base):
+    """Delivery ids already handled, so GitHub's redeliveries are idempotent."""
+
+    __tablename__ = "webhook_delivery"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    event: Mapped[str] = mapped_column(String(64), nullable=False)
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+
+class PackageWatchRow(Base):
+    """The newest version the scheduler has seen for one registry package."""
+
+    __tablename__ = "package_watch"
+    __table_args__ = (UniqueConstraint("ecosystem", "package", name="uq_package_watch"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ecosystem: Mapped[str] = mapped_column(String(32), nullable=False)
+    package: Mapped[str] = mapped_column(String(255), nullable=False)
+    latest_version: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)

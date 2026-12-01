@@ -199,6 +199,10 @@ Commands are picked up on the next scheduled or manual run. To act on them immed
 
 The same run is available locally as `depfix ci --repo OWNER/NAME` with `GITHUB_TOKEN` set.
 
+### Hosted GitHub App
+
+The same run can be offered as an installable GitHub App, with no workflow file: `depfix serve` receives webhooks, `depfix scheduler` polls registries once for every tenant, and `depfix worker` runs each repository's job with a single-repository token and sandboxed installs and tests. See [docs/hosted.md](docs/hosted.md).
+
 ### Hosting the LLM service
 
 The service the Action calls is defined in `infra/llm-proxy/` (Terraform) and `proxy/handler.py`. To run your own, apply it with your AWS credentials and pass its URL as the Action's `llm-service-url` input:

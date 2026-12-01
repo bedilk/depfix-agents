@@ -2410,6 +2410,8 @@ def _cmd_ci(args: argparse.Namespace) -> int:
             logger.exception("pull request maintenance failed")
             console.print(f"[yellow]pull request maintenance skipped: {exc}[/yellow]")
     gh_auth.close()
+    if getattr(args, "maintain_only", False):
+        return 0
 
     # 2. A scheduled run only does new work on the days .depfix.yml's
     #    `schedule` allows; a manual run, a comment command or a requested
@@ -2480,6 +2482,8 @@ def _cmd_ci(args: argparse.Namespace) -> int:
         return worst
 
     flags = [flag for provider_id in scanned for flag in ("--provider", provider_id)] + common
+    if getattr(args, "max_cost", None) is not None:
+        flags += ["--max-cost", str(args.max_cost)]
     worst = max(worst, stage(["plan", repo, *flags]))
     if args.dry_run:
         console.print("[dim]--dry-run: stopping after plan; no branches or PRs written.[/dim]")
@@ -2492,6 +2496,61 @@ def _cmd_ci(args: argparse.Namespace) -> int:
         console.print("[dim]Nothing to apply: no updates were planned this run.[/dim]")
         return worst
     return max(worst, stage(["apply", repo, *flags]))
+
+
+def _cmd_hosted(args: argparse.Namespace) -> int:
+    """The hosted GitHub App's three processes (see docs/hosted.md)."""
+    settings = get_settings()
+    init_schema()
+    if args.command == "serve":
+        from depfix.hosted.server import serve
+
+        serve(args.host, args.port, settings.github_webhook_secret)
+        return 0
+    if args.command == "scheduler":
+        from depfix.hosted import scheduler
+
+        if args.once:
+            result = scheduler.tick(settings)
+            console.print(
+                f"{result.packages_checked} packages checked, "
+                f"{len(result.packages_moved)} moved, {len(result.queued)} repos queued"
+            )
+            return 0
+        scheduler.run_forever(settings, interval_seconds=args.interval)
+        return 0
+
+    from depfix.gh import GitHubAppAuth
+    from depfix.hosted.worker import Worker
+
+    if not settings.github_app_id:
+        console.print("[red]depfix worker needs GITHUB_APP_ID and the App's private key.[/red]")
+        return 2
+    gh_auth = _build_gh_auth(settings)
+    if not isinstance(gh_auth, GitHubAppAuth) or type(gh_auth).__name__ == "GitHubTokenAuth":
+        console.print("[red]depfix worker needs GitHub App credentials, not a token.[/red]")
+        return 2
+    worker = Worker(settings, gh_auth)
+    if args.once:
+        worker.run_once()
+        return 0
+    worker.run_forever(poll_seconds=args.poll)
+    return 0
+
+
+def _append_run_summary(record: dict[str, object]) -> None:
+    """One JSON line per plan/apply stage, for the hosted worker's accounting.
+
+    Written only when ``DEPFIX_RUN_SUMMARY`` names a file; a no-op otherwise.
+    """
+    path = os.environ.get("DEPFIX_RUN_SUMMARY", "").strip()
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+    except OSError:
+        logger.warning("could not write run summary to %s", path)
 
 
 def _local_repo_schedule(root: Path, filename: str) -> Schedule | None:
@@ -2820,6 +2879,14 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
         gh_auth.close()
 
     _print_orchestrator_outcome(outcome, show_skips=args.show_skips)
+    _append_run_summary(
+        {
+            "command": args.command,
+            "cost_usd": round(outcome.total_cost_usd, 6),
+            "prs_opened": outcome.prs_opened,
+            "changes_failed": outcome.changes_failed,
+        }
+    )
 
     # --- Telemetry: record plan/apply outcomes ----------------------------
     from depfix.obs.telemetry import record_fix as _tel_fix
@@ -3595,7 +3662,38 @@ def build_parser() -> argparse.ArgumentParser:
     ci_p.add_argument(
         "--dry-run", action="store_true", help="Scan and plan only; never write branches or PRs"
     )
+    ci_p.add_argument(
+        "--maintain-only",
+        action="store_true",
+        help="Only handle comment commands and stale PRs; plan no new updates",
+    )
+    ci_p.add_argument(
+        "--max-cost",
+        type=float,
+        default=None,
+        metavar="USD",
+        help="Stop planning new fixes once model spend reaches this many USD",
+    )
     _add_command_logging_arguments(ci_p)
+
+    serve_p = sub.add_parser("serve", help="Hosted GitHub App: receive webhooks")
+    serve_p.add_argument("--host", default="0.0.0.0", help="Bind address (default 0.0.0.0)")  # nosec B104 - a server
+    serve_p.add_argument("--port", type=int, default=8080, help="Port (default 8080)")
+    _add_command_logging_arguments(serve_p)
+
+    worker_p = sub.add_parser("worker", help="Hosted GitHub App: run queued repository jobs")
+    worker_p.add_argument("--once", action="store_true", help="Run at most one job, then exit")
+    worker_p.add_argument("--poll", type=float, default=5.0, help="Seconds between empty polls")
+    _add_command_logging_arguments(worker_p)
+
+    scheduler_p = sub.add_parser(
+        "scheduler", help="Hosted GitHub App: poll registries once and queue affected repos"
+    )
+    scheduler_p.add_argument("--once", action="store_true", help="Run one tick, then exit")
+    scheduler_p.add_argument(
+        "--interval", type=float, default=900.0, help="Seconds between ticks (default 900)"
+    )
+    _add_command_logging_arguments(scheduler_p)
 
     return p
 
@@ -3936,6 +4034,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         return _cmd_quickstart(args)
     if args.command == "ci":
         return _cmd_ci(args)
+    if args.command in {"serve", "worker", "scheduler"}:
+        return _cmd_hosted(args)
     if args.command in {"plan", "apply"}:
         return _cmd_pipeline(args)
     return _cmd_run(args)

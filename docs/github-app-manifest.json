@@ -1,0 +1,17 @@
+{
+  "name": "depfix",
+  "url": "https://github.com/bedilk/depfix-agents",
+  "description": "Dependabot for APIs: version bumps and code fixes for breaking SDK changes, as pull requests.",
+  "public": true,
+  "hook_attributes": {
+    "url": "https://YOUR-HOST/webhooks/github",
+    "active": true
+  },
+  "redirect_url": "https://github.com/bedilk/depfix-agents/blob/main/docs/hosted.md",
+  "default_permissions": {
+    "contents": "write",
+    "pull_requests": "write",
+    "metadata": "read"
+  },
+  "default_events": ["push", "pull_request", "issue_comment"]
+}

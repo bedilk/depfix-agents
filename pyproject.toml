@@ -168,6 +168,7 @@ addopts = "-ra --strict-markers --strict-config"
 markers = [
     "integration: hits real external services (LLM API). Slow and costs $.",
     "e2e: end-to-end test running the full pipeline.",
+    "postgres: needs DEPFIX_TEST_POSTGRES_URL (a disposable Postgres database).",
 ]
 pythonpath = ["src", "."]
 
