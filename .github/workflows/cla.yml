@@ -2,7 +2,8 @@ name: CLA
 
 # Asks first-time contributors to sign CLA.md by commenting on their pull
 # request, and records signatures in signatures/version1/cla.json on the
-# unprotected `cla-signatures` branch.
+# unprotected `cla-signatures` branch. The maintainers (bedilk, bedil1010) and
+# bots are exempt.
 #
 # pull_request_target runs this workflow from the base branch with write
 # access. It is safe here because no step checks out or runs the pull
@@ -38,7 +39,7 @@ jobs:
           path-to-signatures: signatures/version1/cla.json
           path-to-document: https://github.com/bedilk/depfix-agents/blob/main/CLA.md
           branch: cla-signatures
-          allowlist: bedilk,dependabot[bot],github-actions[bot],*[bot]
+          allowlist: bedilk,bedil1010,dependabot[bot],github-actions[bot],*[bot]
           lock-pullrequest-aftermerge: false
           custom-notsigned-prcomment: >-
             Thanks for your pull request. Before it can be merged, please read the
