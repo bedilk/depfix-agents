@@ -127,15 +127,26 @@ class Classifier:
                 and event.body.strip()
                 and _BREAKING_MARKERS_RE.search(event.body)
             ):
-                changes += self._notes.classify(
-                    event.body,
-                    package=package,
-                    old_version=event.old_token,
-                    new_version=event.new_token,
-                    provider_id=event.provider_id,
-                    source_url=event.body_url or event.source_url,
-                )
-                cost = self._notes.last_cost
+                try:
+                    changes += self._notes.classify(
+                        event.body,
+                        package=package,
+                        old_version=event.old_token,
+                        new_version=event.new_token,
+                        provider_id=event.provider_id,
+                        source_url=event.body_url or event.source_url,
+                    )
+                    cost = self._notes.last_cost
+                except Exception as exc:
+                    # The version drift is known without the model; only the
+                    # API migrations from the notes are lost. Keep the drift so
+                    # the version bump is still proposed.
+                    logger.warning(
+                        "release notes for %s %s not classified: %s",
+                        package,
+                        event.new_token,
+                        exc,
+                    )
             return ClassifyOutcome(changes=changes, cost=cost)
 
         if event.spec_changes:

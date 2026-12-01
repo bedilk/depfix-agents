@@ -6,6 +6,7 @@ import contextlib
 import dataclasses
 import logging
 from dataclasses import dataclass
+from typing import Any
 
 from depfix.apply.models import EditOrigin, EditVerdict, FileEdit
 from depfix.apply.workspace import WorkspaceEditor
@@ -18,6 +19,20 @@ from depfix.scanners.removals import narrow_to_symbols
 from depfix.scanners.repo import symbols_for_change
 
 logger = logging.getLogger(__name__)
+
+# providers.yaml names registries; the fixer, verifier and lockfile code name
+# languages. An upgrade plan carries the registry name.
+_LANGUAGE = {"npm": "javascript", "pypi": "python", "rubygems": "ruby", "go": "go"}
+
+
+def _language(ecosystem: str) -> str:
+    return _LANGUAGE.get(ecosystem, ecosystem)
+
+
+def unresolved_migrations(plan: UpgradePlan, steps: list[UpgradeStep]) -> list:
+    """The plan's API migrations that no source step rewrote."""
+    done = {st.dedupe_key for st in steps if st.kind == StepKind.SOURCE}
+    return [c for c in plan.migrations if c.dedupe_key not in done]
 
 
 @dataclass
@@ -33,6 +48,7 @@ class UpgradeResult:
     total_cost: float = 0.0
     total_tokens: int = 0
     rejected_reason: str = ""
+    unresolved: list = dataclasses.field(default_factory=list)
 
 
 def run_upgrade(
@@ -48,14 +64,23 @@ def run_upgrade(
     from depfix.core.fix_service import build_fix_pipeline
     from depfix.verify.confidence import ConfidenceTier
 
+    language = _language(plan.ecosystem)
     editor = WorkspaceEditor(checkout)
     edits: list[FileEdit] = []
     steps: list[UpgradeStep] = []
     notes = list(plan.notes)
     cost = tokens = 0.0
 
-    # 1. Source migrations
-    for change in plan.migrations:
+    # 1. Source migrations. A window wider than upgrade_max_migrations is not
+    # rewritten automatically; with upgrade_bump_without_fixes the version bump
+    # is still proposed and every migration is listed for a person.
+    too_many = len(plan.migrations) > settings.upgrade_max_migrations
+    if too_many:
+        notes.append(
+            f"{len(plan.migrations)} API migrations in this window exceed "
+            f"upgrade_max_migrations={settings.upgrade_max_migrations}; no code was rewritten"
+        )
+    for change in [] if too_many else plan.migrations:
         symbols = symbols_for_change(plan.provider_id, change)
         scoped = narrow_to_symbols(scan_result, symbols)
         if not scoped.actionable_sites:
@@ -68,7 +93,7 @@ def run_upgrade(
             fixer=fixer,
             editor=editor,
             max_retries=settings.retry_max_rounds,
-            ecosystem=plan.ecosystem,
+            ecosystem=language,
         )
         # Disable per-migration verification; we verify the whole tree once below
         if hasattr(pipeline, "_verifier"):
@@ -111,7 +136,8 @@ def run_upgrade(
         else:
             notes.append(f"{change.old_api}: produced no on-disk edit")
 
-    if plan.has_source_work and not any(s.kind == StepKind.SOURCE for s in steps):
+    unresolved = unresolved_migrations(plan, steps)
+    if unresolved and not settings.upgrade_bump_without_fixes:
         return UpgradeResult(
             plan,
             [],
@@ -123,11 +149,28 @@ def run_upgrade(
             total_tokens=int(tokens),
             rejected_reason="no source migration produced an edit",
         )
+    if unresolved:
+        # Like Dependabot, still propose the version bump; the PR opens for
+        # review and lists the API changes a person has to make by hand.
+        notes.extend(
+            f"needs a manual change: {c.old_api} -> {getattr(c, 'replacement', None) or c.new_api}"
+            for c in unresolved
+        )
 
     # 2. One manifest bump to exact target version
-    from depfix.codemods.lockfile import build_upgrade_manifest_bumps
+    manifest_plan: Any
+    if language in ("python", "ruby"):
+        from depfix.ecosystems.version_bumps import bump_declarations
 
-    manifest_plan = build_upgrade_manifest_bumps(checkout.path, plan.package, plan.target_version)
+        manifest_plan = bump_declarations(
+            checkout.path, language, plan.package, plan.target_version
+        )
+    else:
+        from depfix.codemods.lockfile import build_upgrade_manifest_bumps
+
+        manifest_plan = build_upgrade_manifest_bumps(
+            checkout.path, plan.package, plan.target_version
+        )
     notes.extend(manifest_plan.declines)
 
     for bump in manifest_plan.bumps:
@@ -193,7 +236,7 @@ def run_upgrade(
             max_output_bytes=settings.verify_max_output_bytes,
             typecheck_enabled=settings.verify_typecheck_enabled,
             typecheck_timeout=settings.verify_typecheck_timeout,
-            ecosystem=plan.ecosystem,
+            ecosystem=language,
             coverage_enabled=getattr(settings, "verify_coverage_enabled", False),
             contract_enabled=getattr(settings, "verify_contract_enabled", False),
             flake_retries=getattr(settings, "verify_flake_retries", 1),
@@ -250,15 +293,36 @@ def run_upgrade(
 
     committable = [e for e in edits if e.verdict in (EditVerdict.KEPT, EditVerdict.APPLIED)]
     return UpgradeResult(
-        plan, edits, steps, committable, confidence, reason, verification, notes, cost, int(tokens)
+        plan,
+        edits,
+        steps,
+        committable,
+        confidence,
+        reason,
+        verification,
+        notes,
+        cost,
+        int(tokens),
+        unresolved=unresolved,
     )
 
 
 def _refresh_lockfile(checkout, editor, plan: UpgradePlan, settings) -> tuple[list, str]:
     """Refresh lockfile after manifest bump. Returns (edits, message)."""
-    from depfix.codemods.lockfile import lockfile_paths, try_refresh_javascript_lockfile
+    from depfix.codemods.lockfile import (
+        committed_lockfile_paths,
+        lockfile_paths,
+        try_refresh_javascript_lockfile,
+    )
 
-    if plan.ecosystem == "javascript":
+    if _language(plan.ecosystem) == "javascript":
+        # Only refresh lockfiles the repository already commits; a lockfile
+        # the package manager creates from nothing is not part of the upgrade
+        # (and cannot be replayed onto a fresh clone at apply time).
+        existing: dict[object, bytes] = {}
+        for lp in committed_lockfile_paths(checkout.path):
+            with contextlib.suppress(OSError):
+                existing[lp.resolve()] = lp.read_bytes()
         ok, message = try_refresh_javascript_lockfile(
             checkout.path,
             timeout=settings.verify_install_timeout,
@@ -268,9 +332,14 @@ def _refresh_lockfile(checkout, editor, plan: UpgradePlan, settings) -> tuple[li
             return [], f"lockfile refresh failed: {message}"
         lock_edits = []
         for lp in lockfile_paths(checkout.path):
+            if lp.resolve() not in existing:
+                continue
             relpath = lp.relative_to(checkout.path).as_posix()
             try:
                 new_content = lp.read_text(encoding="utf-8")
+                # Put the committed bytes back first, so the edit's recorded
+                # base is the repository's lockfile, not the refreshed one.
+                lp.write_bytes(existing[lp.resolve()])
                 lock_edits.append(
                     editor.write_fix(
                         relpath,

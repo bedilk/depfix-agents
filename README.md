@@ -158,6 +158,17 @@ Then enable **Settings → Actions → General → Allow GitHub Actions to creat
 
 Each run detects the tracked SDKs in your manifests, scans for drift and affected call sites, and opens one pull request per upgrade. Set `provider: openai,stripe` to restrict it, or `dry-run: 'true'` to plan without opening PRs.
 
+What each pull request contains:
+
+| Situation | Pull request |
+|---|---|
+| Newer release, no breaking change touches your code | Version bump in `package.json`, `requirements*.txt` / `pyproject.toml` / `Pipfile`, or `Gemfile` / `*.gemspec`, ready for review (a draft if depfix's own checks were inconclusive) |
+| Major version step | Same bump, opened as a draft |
+| Breaking change affects your code | Bump plus code changes, opened as a draft |
+| Some code changes could not be written | Bump plus whatever was rewritten, as a draft that lists the remaining changes |
+
+Bumps keep your declaration style: `>=1.0,<2` becomes `>=2.3.0,<3`, `~> 5.0` becomes `~> 8.3`, `^1.2` becomes `^1.4.3`. A release younger than 72 hours is skipped until it ages (`VERSION_COOLDOWN_HOURS`).
+
 The same run is available locally as `depfix ci --repo OWNER/NAME` with `GITHUB_TOKEN` set.
 
 ### Hosting the LLM service

@@ -324,6 +324,12 @@ class Settings(BaseSettings):
     )
     apply_min_confidence: Literal["high", "medium", "low", "none"] = Field(default="low")
     draft_below_confidence: Literal["high", "medium", "low", "none"] = Field(default="high")
+    draft_code_changes: bool = Field(
+        default=True,
+        description="Open every PR that rewrites source code (not just a dependency "
+        "version) as a draft, so a person reads model- or codemod-written code before it "
+        "can be merged. Plain version bumps open ready for review, like Dependabot's.",
+    )
     codemods_enabled: bool = Field(default=True)
     verify_characterize_enabled: bool = Field(default=False)
     verify_characterize_timeout: int = Field(default=120, ge=1, le=1800)
@@ -566,6 +572,13 @@ class Settings(BaseSettings):
         default=True,
         description="Compose a registry drift and the API migrations inside its version "
         "window into one verified PR. False restores one PR per classified change.",
+    )
+    upgrade_bump_without_fixes: bool = Field(
+        default=True,
+        description="When an upgrade's API migrations cannot all be rewritten (the model "
+        "produced no edit, or the window exceeds upgrade_max_migrations), still open the "
+        "version-bump PR, as a draft that lists the changes left to make by hand. False "
+        "restores the old behaviour of opening nothing.",
     )
     upgrade_max_migrations: int = Field(
         default=8,

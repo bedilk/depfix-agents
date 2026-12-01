@@ -43,6 +43,37 @@ class DriftPlan:
     cross_major: bool = False
 
 
+def _rewrite_json_dependency(
+    original: str, document: dict, section: str, package: str, old: str, new: str
+) -> str:
+    """``package.json`` with one dependency's range changed.
+
+    The edit is textual so the file's indentation, key order and line endings
+    are kept and the diff is one line. If the declaration can't be located
+    uniquely, the document is reserialised with the file's own indentation.
+    """
+    section_at = re.search(rf'"{re.escape(section)}"\s*:\s*\{{', original)
+    if section_at is not None:
+        entry = re.compile(rf'("{re.escape(package)}"\s*:\s*")({re.escape(old)})(")')
+        end = original.find("}", section_at.end())
+        window = original[section_at.end() : end if end != -1 else len(original)]
+        if len(entry.findall(window)) == 1:
+            start = section_at.end()
+            return (
+                original[:start]
+                + entry.sub(rf"\g<1>{new}\g<3>", window)
+                + original[start + len(window) :]
+            )
+    first = re.search(r"\n([ \t]+)\S", original)
+    indent: int | str = 2
+    if first is not None:
+        indent = len(first.group(1)) if " " in first.group(1) else first.group(1)
+    newline = "\r\n" if "\r\n" in original else "\n"
+    fixed = json.dumps(document, indent=indent)
+    fixed = fixed.replace("\n", newline)
+    return fixed + (newline if original.endswith(("\n", "\r\n")) else "")
+
+
 def _major(value: str) -> int | None:
     # Stripe-style dated API versions are not semver package releases.
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value.strip()):
@@ -247,8 +278,9 @@ def build_dependency_drift_plan(
                 )
                 break
             dependencies[change.package] = new_range  # type: ignore[index]
-            indent = 4 if '\n    "' in original else 2
-            fixed = json.dumps(document, indent=indent) + ("\n" if original.endswith("\n") else "")
+            fixed = _rewrite_json_dependency(
+                original, document, section, change.package, current, new_range
+            )
             bumps.append(
                 ManifestBump(relpath, original, fixed, change.package, section, current, new_range)
             )
@@ -470,8 +502,9 @@ def build_manifest_bumps(root: Path, change: BreakingChange) -> list[ManifestBum
                 # than abandoning the whole manifest.
                 continue
             dependencies[change.package] = new_range  # type: ignore[index]
-            indent = 4 if '\n    "' in original else 2
-            fixed = json.dumps(document, indent=indent) + ("\n" if original.endswith("\n") else "")
+            fixed = _rewrite_json_dependency(
+                original, document, section, change.package, current, new_range
+            )
             bumps.append(
                 ManifestBump(
                     path.relative_to(root).as_posix(),
@@ -542,8 +575,9 @@ def build_upgrade_manifest_bumps(root: Path, package: str, target_version: str) 
                 declines.append(f"{relpath}: cannot rewrite the range {current!r}")
                 break
             deps[package] = new_range  # type: ignore[index]
-            indent = 4 if '\n    "' in original else 2
-            fixed = json.dumps(document, indent=indent) + ("\n" if original.endswith("\n") else "")
+            fixed = _rewrite_json_dependency(
+                original, document, section, package, current, new_range
+            )
             bumps.append(
                 ManifestBump(relpath, original, fixed, package, section, current, new_range)
             )
@@ -642,3 +676,28 @@ def lockfile_paths(root: Path) -> list[Path]:
         for path in root.rglob("*")
         if path.is_file() and path.name in names and "node_modules" not in path.parts
     ]
+
+
+def committed_lockfile_paths(root: Path) -> list[Path]:
+    """``lockfile_paths`` limited to files the repository's git index tracks.
+
+    Verification runs ``npm install`` in the checkout before the drift and
+    upgrade paths refresh lockfiles, and that install can create a lockfile
+    the repository never committed. Such a file is not part of the change.
+    Outside a git checkout every lockfile counts.
+    """
+    import subprocess  # nosec B404 - fixed argv, no shell
+
+    paths = lockfile_paths(root)
+    try:
+        listed = subprocess.run(  # nosec B603 B607 - fixed argv, no shell
+            ["git", "-C", str(root), "ls-files", "-z"],
+            capture_output=True,
+            check=True,
+            timeout=30,
+        ).stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return paths
+    tracked = {name for name in listed.split("\0") if name}
+    resolved_root = root.resolve()
+    return [p for p in paths if p.resolve().relative_to(resolved_root).as_posix() in tracked]

@@ -57,8 +57,8 @@ from depfix.config import Settings
 from depfix.core.fix_service import FixServiceResult, run_fix_for_change
 from depfix.core.models import BreakingChange, ChangeKind, is_method_removal
 from depfix.core.pipeline import FixPipelineResult
-from depfix.core.upgrade import UpgradePlan, build_upgrade_plan
-from depfix.core.upgrade_service import UpgradeResult, run_upgrade
+from depfix.core.upgrade import StepKind, UpgradePlan, build_upgrade_plan
+from depfix.core.upgrade_service import UpgradeResult, run_upgrade, unresolved_migrations
 from depfix.fixers.bedrock import BedrockFixGenerator
 from depfix.fixers.gemini import FixGenerator
 from depfix.fixers.ollama import OllamaFixGenerator
@@ -137,6 +137,7 @@ def _is_major_dependency_review(change: BreakingChange, settings: Settings | Non
     if settings is not None:
         kwargs["max_major_gap"] = settings.drift_max_major_gap
         kwargs["max_minor_gap"] = settings.drift_max_minor_gap
+        kwargs["scope"] = settings.drift_scope
     return dependency_drift_policy(change, **kwargs) == "review_pr"
 
 
@@ -423,10 +424,43 @@ class Orchestrator:
                 len(ordered),
             )
 
+        # Several feed records can describe the same version move (the registry
+        # drift itself, plus e.g. a "Ruby >= 2.6" requirement note for the same
+        # release). They make identical manifest edits, so only the first gets
+        # a PR; the registry's own record is put first.
+        def _span(c: BreakingChange) -> tuple[str, str, str] | None:
+            if c.kind is not ChangeKind.DEPENDENCY_VERSION_BUMP:
+                return None
+            return (c.package, c.old_version, c.new_version)
+
+        ordered = sorted(
+            ordered,
+            key=lambda c: _span(c) is not None and c.old_api != f"{c.package}@{c.old_version}",
+        )
+        bumped_spans: dict[tuple[str, str, str], str] = {}
+
         for change in ordered:
             if self._budget.expired:
                 stopped_early = True
                 break
+
+            span = _span(change)
+            if span is not None and span in bumped_spans:
+                change_outcomes.append(
+                    ChangeOutcome(
+                        dedupe_key=change.dedupe_key,
+                        package=change.package,
+                        old_api=change.old_api,
+                        kind=change.kind.value,
+                        skip_reason=SkipReason.ALREADY_TERMINAL,
+                        skip_detail_text=(
+                            f"same version bump as {bumped_spans[span][:12]} in this run"
+                        ),
+                    )
+                )
+                continue
+            if span is not None:
+                bumped_spans[span] = change.dedupe_key
 
             if (repo_full_name, change.dedupe_key) in self._covered_this_run:
                 change_outcomes.append(
@@ -1315,6 +1349,10 @@ class Orchestrator:
                         repo_config.draft_pr
                         or _is_major_dependency_review(change, self._settings)
                         or fix_service_result.cross_major_drift
+                        or (
+                            self._settings.draft_code_changes
+                            and change.kind is not ChangeKind.DEPENDENCY_VERSION_BUMP
+                        )
                     ),
                     escalated=fix_service_result.escalated,
                     plan_digest=plan_digest,
@@ -1506,35 +1544,40 @@ class Orchestrator:
         key = (package, version)
         if key in self._version_age_cache:
             return self._version_age_cache[key]
-        ecosystem = next(
-            (
+        # The same name can live in several registries (npm and PyPI both have
+        # ``twilio``); the first registry that knows this exact version wins.
+        ecosystems = list(
+            dict.fromkeys(
                 sdk.ecosystem
                 for p in self._providers.values()
                 for sdk in p.sdk_packages
                 if sdk.name == package
-            ),
-            None,
+            )
         )
         age: float | None = None
-        if ecosystem is not None:
+        if ecosystems:
             import httpx
 
             from depfix.sources.release_age import version_age_hours, version_published_at
 
-            try:
-                with httpx.Client(timeout=self._settings.http_timeout) as http:
-                    age = version_age_hours(
-                        version_published_at(
+            with httpx.Client(timeout=self._settings.http_timeout) as http:
+                for ecosystem in ecosystems:
+                    try:
+                        published = version_published_at(
                             http,
                             ecosystem=ecosystem,
                             package=package,
                             version=version,
                             npm_registry_url=self._settings.npm_registry_url,
                             pypi_registry_url=self._settings.pypi_registry_url,
+                            rubygems_registry_url=self._settings.rubygems_registry_url,
                         )
-                    )
-            except Exception:
-                logger.debug("release-age lookup failed for %s", key, exc_info=True)
+                    except Exception:
+                        logger.debug("release-age lookup failed for %s", key, exc_info=True)
+                        continue
+                    if published is not None:
+                        age = version_age_hours(published)
+                        break
         self._version_age_cache[key] = age
         return age
 
@@ -1542,7 +1585,10 @@ class Orchestrator:
         self, session: Session, plan: UpgradePlan, repo_full_name: str, ref_sha: str
     ) -> tuple[SkipReason, str] | None:
         """Checks that only become possible once the upgrade's members are known."""
-        if len(plan.migrations) > self._settings.upgrade_max_migrations:
+        if (
+            len(plan.migrations) > self._settings.upgrade_max_migrations
+            and not self._settings.upgrade_bump_without_fixes
+        ):
             return (
                 SkipReason.MAX_CHANGES_PER_RUN_REACHED,
                 f"{len(plan.migrations)} migrations in the "
@@ -1683,7 +1729,8 @@ class Orchestrator:
         edits: list[FileEdit] = []
         for planned in artifact.edits:
             path = checkout.path / planned.relpath
-            if path.read_text(encoding="utf-8") != planned.original_content:
+            actual = path.read_text(encoding="utf-8") if path.exists() else ""
+            if actual != planned.original_content:
                 raise ValueError(
                     f"plan artifact is stale: {planned.relpath} no longer matches its "
                     "planned base; run `depfix plan` again"
@@ -1714,6 +1761,7 @@ class Orchestrator:
             confidence=ConfidenceTier(artifact.confidence),
             confidence_reason=artifact.verified_by,
             notes=list(artifact.notes),
+            unresolved=unresolved_migrations(plan, list(artifact.steps)),
         )
 
     def _process_upgrade(
@@ -1830,6 +1878,11 @@ class Orchestrator:
                 draft=(
                     repo_config.draft_pr
                     or plan.needs_draft
+                    or bool(result.unresolved)
+                    or (
+                        self._settings.draft_code_changes
+                        and any(st.kind == StepKind.SOURCE for st in result.steps)
+                    )
                     or not result.confidence.at_least(  # type: ignore[attr-defined]
                         ConfidenceTier(self._settings.draft_below_confidence)
                     )
@@ -1939,7 +1992,8 @@ class Orchestrator:
         edits: list[FileEdit] = []
         for planned in artifact.edits:
             path = checkout.path / planned.relpath
-            actual = path.read_text(encoding="utf-8")
+            # A file the plan created (e.g. a generated lockfile) has no base.
+            actual = path.read_text(encoding="utf-8") if path.exists() else ""
             if actual != planned.original_content:
                 raise ValueError(
                     f"plan artifact is stale: {planned.relpath} no longer matches its planned base"
@@ -2025,7 +2079,11 @@ class Orchestrator:
                 edits=edits,
             )
         confidence_floor = ConfidenceTier(self._settings.draft_below_confidence)
-        auto_draft = not fix_result.confidence.at_least(confidence_floor)
+        # A plain version bump opens ready for review, like Dependabot's, even
+        # when the repo has no tests to raise its confidence; majors and code
+        # rewrites still arrive here with ``draft`` already set.
+        plain_bump = change.kind is ChangeKind.DEPENDENCY_VERSION_BUMP
+        auto_draft = not plain_bump and not fix_result.confidence.at_least(confidence_floor)
         pr = open_pull_request(
             owner=owner,
             repo=name,

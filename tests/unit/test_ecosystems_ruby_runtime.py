@@ -12,7 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
-from depfix.ecosystems import ruby_lockfile, ruby_manifests, ruby_runtime, ruby_validator
+from depfix.ecosystems import ruby_lockfile, ruby_runtime, ruby_validator, version_bumps
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -140,7 +140,7 @@ def test_has_test_setup_false_for_empty_checkout(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# ruby_manifests: _iter_gemfiles skips .depfix-bundle
+# version_bumps: _ruby_files skips .depfix-bundle
 # ---------------------------------------------------------------------------
 
 
@@ -148,7 +148,7 @@ def test_iter_gemfiles_skips_depfix_bundle_directory(tmp_path: Path) -> None:
     _write(tmp_path / "Gemfile", "source 'https://rubygems.org'\n")
     _write(tmp_path / ".depfix-bundle" / "gems" / "rack-3.0.0" / "Gemfile", "")
 
-    found = ruby_manifests._iter_gemfiles(tmp_path)
+    found = version_bumps._ruby_files(tmp_path)
     paths = [p.relative_to(tmp_path).as_posix() for p in found]
 
     assert "Gemfile" in paths
@@ -159,21 +159,21 @@ def test_iter_gemfiles_skips_vendor_directory(tmp_path: Path) -> None:
     _write(tmp_path / "Gemfile", "source 'https://rubygems.org'\n")
     _write(tmp_path / "vendor" / "bundle" / "Gemfile", "")
 
-    found = ruby_manifests._iter_gemfiles(tmp_path)
+    found = version_bumps._ruby_files(tmp_path)
     paths = [p.relative_to(tmp_path).as_posix() for p in found]
 
     assert "Gemfile" in paths
     assert not any("vendor" in p for p in paths)
 
 
-def test_iter_gemfiles_does_not_include_gemspec_files(tmp_path: Path) -> None:
+def test_ruby_files_include_gemspec_files(tmp_path: Path) -> None:
     _write(tmp_path / "Gemfile", "source 'https://rubygems.org'\n")
     _write(tmp_path / "my_gem.gemspec", "Gem::Specification.new {|s| s.name = 'my_gem' }\n")
 
-    found = ruby_manifests._iter_gemfiles(tmp_path)
+    found = version_bumps._ruby_files(tmp_path)
     names = [p.name for p in found]
 
-    assert "my_gem.gemspec" not in names
+    assert "my_gem.gemspec" in names
     assert "Gemfile" in names
 
 

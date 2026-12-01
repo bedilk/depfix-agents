@@ -441,8 +441,13 @@ def _observed_version(dependency: DeclaredDependency, feed_version: str) -> str 
         return declared
     feed = parse_semver(feed_version)
     lower_bound = re.fullmatch(r"[~^]?(v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)", declared.strip())
-    if feed is None or lower_bound is None:
+    if feed is not None and lower_bound is not None:
+        if range_allows_major(declared, feed[0]) is not False:
+            return None
+        return lower_bound.group(1)
+    if dependency.manifest_path.endswith("package.json"):
         return None
-    if range_allows_major(declared, feed[0]) is not False:
-        return None
-    return lower_bound.group(1)
+    # PyPI, Poetry and RubyGems constraints: "==9.0.0", ">=7.0,<8", "~> 5.0".
+    from depfix.ecosystems.version_bumps import observed_floor
+
+    return observed_floor(declared, feed_version)

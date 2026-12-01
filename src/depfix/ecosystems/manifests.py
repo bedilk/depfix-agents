@@ -268,9 +268,11 @@ def scan_rust_dependencies(root: Path, packages: list[str]) -> list[DependencyDe
 # ---------------------------------------------------------------------------
 
 _GEMFILE_RE = re.compile(
-    r"""^\s*gem\s+['"](?P<name>[\w-]+)['"](?:\s*,\s*['"](?P<constraint>[^'"]+)['"])?""",
+    r"""^\s*gem\s+['"](?P<name>[\w.-]+)['"]"""
+    r"""(?P<constraints>(?:\s*,\s*['"][^'"]+['"])*)""",
     re.MULTILINE,
 )
+_GEM_CONSTRAINT_RE = re.compile(r"""['"]([^'"]+)['"]""")
 _GEMFILE_LOCK_RE = re.compile(r"^\s{4}(?P<name>[\w-]+)\s+\((?P<version>[\w.]+)\)", re.MULTILINE)
 
 
@@ -288,7 +290,11 @@ def scan_ruby_dependencies(root: Path, packages: list[str]) -> list[DependencyDe
                     DependencyDeclaration(
                         package=match.group("name"),
                         manifest_path=str(gemfile),
-                        declared_version=match.group("constraint"),
+                        # Every constraint, comma-joined: "~> 7.0, < 7.5".
+                        declared_version=", ".join(
+                            _GEM_CONSTRAINT_RE.findall(match.group("constraints"))
+                        )
+                        or None,
                         resolved_version=None,
                         source="manifest",
                     ),

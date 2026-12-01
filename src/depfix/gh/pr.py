@@ -24,7 +24,9 @@ DEFAULT_GITHUB_API_URL = "https://api.github.com"
 def pr_title_for(change: BreakingChange) -> str:
     """Short, informative title -- same "old -> new" shape used elsewhere
     (e.g. commit messages), so a PR list and a commit log read the same
-    way."""
+    way. A version bump reads like Dependabot's: "bump X from A to B"."""
+    if change.kind is ChangeKind.DEPENDENCY_VERSION_BUMP and change.old_version:
+        return f"depfix: bump {change.package} from {change.old_version} to {change.new_version}"
     return f"depfix: migrate {change.old_api} -> {change.replacement}"
 
 

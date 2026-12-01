@@ -68,6 +68,27 @@ def pypi_version_published_at(
     return min(times) if times else None  # type: ignore[type-var]
 
 
+def rubygems_version_published_at(
+    http: httpx.Client, registry_url: str, package: str, version: str
+) -> datetime | None:
+    """Publish time of one gem version, from the RubyGems versions API."""
+    from urllib.parse import quote
+
+    url = f"{registry_url.rstrip('/')}/api/v1/versions/{quote(package, safe='')}.json"
+    try:
+        response = http.get(url)
+        response.raise_for_status()
+        versions = response.json()
+    except (httpx.HTTPError, ValueError):
+        return None
+    if not isinstance(versions, list):
+        return None
+    for entry in versions:
+        if isinstance(entry, dict) and entry.get("number") == version:
+            return _parse_iso(entry.get("created_at"))
+    return None
+
+
 def version_published_at(
     http: httpx.Client,
     *,
@@ -76,6 +97,7 @@ def version_published_at(
     version: str,
     npm_registry_url: str,
     pypi_registry_url: str,
+    rubygems_registry_url: str = "https://rubygems.org",
 ) -> datetime | None:
     """Dispatch to the right registry, or ``None`` for an unsupported one."""
     if not package or not version:
@@ -84,6 +106,8 @@ def version_published_at(
         return npm_version_published_at(http, npm_registry_url, package, version)
     if ecosystem in ("pypi", "pip"):
         return pypi_version_published_at(http, pypi_registry_url, package, version)
+    if ecosystem in ("rubygems", "gem"):
+        return rubygems_version_published_at(http, rubygems_registry_url, package, version)
     return None
 
 

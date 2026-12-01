@@ -124,10 +124,16 @@ class UsageCandidateResolver:
         if not source_text:
             return UsageCandidateResult([], "feed provides no release-note or spec evidence")
 
-        response = self._completer.complete(
-            _prompt(event, package=package, observed_symbols=observed, source_text=source_text),
-            temperature=0.0,
-        )
+        try:
+            response = self._completer.complete(
+                _prompt(event, package=package, observed_symbols=observed, source_text=source_text),
+                temperature=0.0,
+            )
+        except Exception as exc:
+            # Discovery is an optional enrichment of the scan; a model that is
+            # unreachable, over quota or misconfigured must not fail the scan.
+            logger.warning("usage-candidate discovery skipped for %s: %s", package, exc)
+            return UsageCandidateResult([], f"model call failed: {type(exc).__name__}")
         payload = _parse_array(response.text)
         changes: list[BreakingChange] = []
         for item in payload:
