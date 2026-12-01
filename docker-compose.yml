@@ -60,6 +60,54 @@ services:
     #   docker compose run --rm app --codebase /work --show-diffs
     command: ["--help"]
 
+  # --- Hosted GitHub App (docs/hosted.md) -----------------------------------
+  # `docker compose --profile hosted up -d` after building the images:
+  #   docker build -t depfix:local . && docker build -t depfix-hosted -f docker/hosted.Dockerfile .
+  #   docker build -t depfix-runner -f docker/runner.Dockerfile .
+  api:
+    profiles: ["hosted"]
+    image: depfix-hosted
+    depends_on: { postgres: { condition: service_healthy } }
+    env_file: [.env.hosted]
+    environment:
+      DATABASE_URL: postgresql+psycopg://depfix:depfix@postgres:5432/depfix
+    command: ["serve", "--port", "8080"]
+    ports: ["8080:8080"]
+    restart: unless-stopped
+
+  scheduler:
+    profiles: ["hosted"]
+    image: depfix-hosted
+    depends_on: { postgres: { condition: service_healthy } }
+    env_file: [.env.hosted]
+    environment:
+      DATABASE_URL: postgresql+psycopg://depfix:depfix@postgres:5432/depfix
+    command: ["scheduler", "--interval", "900"]
+    restart: unless-stopped
+
+  worker:
+    profiles: ["hosted"]
+    image: depfix-hosted
+    depends_on: { postgres: { condition: service_healthy } }
+    env_file: [.env.hosted]
+    environment:
+      DATABASE_URL: postgresql+psycopg://depfix:depfix@postgres:5432/depfix
+      HOSTED_WORK_DIR: /var/lib/depfix/jobs
+      SANDBOX_CONTAINER_IMAGE: depfix-runner
+    # The worker starts sandbox containers on the host's Docker daemon, which
+    # mounts job directories by host path -- so the jobs directory is mounted
+    # at the same path here as on the host.
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /var/lib/depfix/jobs:/var/lib/depfix/jobs
+    # Not root: reach the Docker socket through its group instead
+    # (DOCKER_GID = `stat -c %g /var/run/docker.sock` on the host).
+    group_add: ["${DOCKER_GID:-999}"]
+    command: ["worker"]
+    restart: unless-stopped
+    deploy:
+      replicas: 2
+
 volumes:
   postgres_data:
   redis_data:

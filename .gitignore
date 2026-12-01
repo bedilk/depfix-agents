@@ -26,3 +26,4 @@ output/
 .depfix-e2e.sqlite3
 .depfix-cache/
 .DS_Store
+.env.hosted

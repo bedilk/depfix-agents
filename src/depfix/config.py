@@ -188,6 +188,39 @@ class Settings(BaseSettings):
         "for environments where an inline multi-line env var is awkward.",
     )
 
+    # --- Hosted GitHub App (depfix serve / worker / scheduler) -------------------
+    github_webhook_secret: str = Field(
+        default="",
+        description="Secret set on the GitHub App's webhook. `depfix serve` refuses to start "
+        "without it and rejects any delivery whose signature doesn't match.",
+    )
+    hosted_monthly_budget_usd: float = Field(
+        default=5.0,
+        ge=0.0,
+        description="Default model spend allowed per installation per calendar month. An "
+        "installation's own monthly_budget_usd overrides it.",
+    )
+    hosted_job_timeout_seconds: float = Field(
+        default=1800.0,
+        ge=60.0,
+        description="Wall-clock cap for one repository job; the run is killed past it.",
+    )
+    hosted_llm_service_url: str = Field(
+        default="",
+        description="LLM service each job's `depfix ci` sends model calls to "
+        "(DEPFIX_LLM_PROXY_URL), authenticated by the job's installation token.",
+    )
+    hosted_sweep_hours: float = Field(
+        default=24.0,
+        ge=1.0,
+        description="Every installed repository gets a full update run at least this often.",
+    )
+    hosted_work_dir: str = Field(
+        default="",
+        description="Where jobs clone repositories and keep their throwaway state. Empty uses "
+        "the system temp dir.",
+    )
+
     # --- Repo checkout (Week 3) --------------------------------------------------
     clone_dir: str = Field(
         default="", description="Base directory for repo clones. Empty uses the system temp dir."

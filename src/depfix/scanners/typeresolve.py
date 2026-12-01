@@ -110,12 +110,13 @@ def resolve_ts_call_sites(
         return []
 
     try:
-        result = subprocess.run(
+        # `require("typescript")` loads the repository's own node_modules, so
+        # this runs in the sandbox: no credentials in its environment, and a
+        # container when one is configured.
+        result = _sandboxed(
             [node, "-e", _RESOLVER, str(tsconfig), str(checkout_root), json.dumps(sdk_packages)],
-            capture_output=True,
-            text=True,
+            cwd=checkout_root,
             timeout=timeout,
-            cwd=str(checkout_root),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         logger.debug("typeresolve: tsc failed for %s: %s", checkout_root, exc)
@@ -186,13 +187,7 @@ def resolve_python_call_sites(
         return []
 
     try:
-        result = subprocess.run(
-            [pyright, "--outputjson"],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            cwd=str(checkout_root),
-        )
+        result = _sandboxed([pyright, "--outputjson"], cwd=checkout_root, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as exc:
         logger.debug("typeresolve: pyright failed for %s: %s", checkout_root, exc)
         return []
@@ -210,3 +205,15 @@ def resolve_python_call_sites(
         len(data.get("generalDiagnostics", [])),
     )
     return []
+
+
+def _sandboxed(argv: list[str], *, cwd: Path, timeout: float) -> subprocess.CompletedProcess[str]:
+    """Run through :func:`depfix.verify.sandbox.run_sandboxed`; same result shape."""
+    from depfix.verify.sandbox import run_sandboxed
+
+    result = run_sandboxed(argv, cwd=cwd, timeout=timeout)
+    if result.timed_out:
+        raise subprocess.TimeoutExpired(argv, timeout)
+    if result.error:
+        raise OSError(result.error)
+    return subprocess.CompletedProcess(argv, result.exit_code, result.stdout, result.stderr)
