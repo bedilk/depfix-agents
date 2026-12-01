@@ -151,7 +151,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: bedilk/depfix-action@v0.3.1
+      - uses: bedilk/depfix-action@v0.3.2
 ```
 
 Then enable **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**. No API key, secret or GitHub App is needed: model calls go through the depfix LLM service, which accepts the workflow's own token, with a daily limit per repository.
