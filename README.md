@@ -8,7 +8,17 @@
 
 ## Use it
 
-Add `.github/workflows/depfix.yml` to your repository:
+**One command** (needs the [GitHub CLI](https://cli.github.com)):
+
+```bash
+gh extension install bedilk/gh-depfix
+gh depfix enable                 # this repository
+gh depfix enable --org my-org    # every repository with npm, Python or Ruby dependencies
+```
+
+It opens an **Enable depfix** pull request. Merge it and you're done: no API key, no secret.
+
+**Or by hand:** add `.github/workflows/depfix.yml`:
 
 ```yaml
 name: depfix
@@ -26,12 +36,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: bedilk/depfix-action@v0.3.3
+      - uses: bedilk/depfix-action@v1
 ```
 
-Then enable **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**. That's all: no API key, no secret. Model calls go through depfix's LLM service, which accepts the workflow's own token.
+and enable **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**. If you skip the setting, depfix still runs and puts a one-click "create pull request" link on the run page.
 
-To try it from a terminal instead: `pip install depfix-ai`, then `depfix ci --repo OWNER/NAME` with `GITHUB_TOKEN` set.
+To run it from a terminal: `pip install depfix-ai`, then `depfix ci --repo OWNER/NAME` with `GITHUB_TOKEN` set.
 
 ## What you get
 
@@ -90,7 +100,7 @@ Only code rewrites use a model, and upstream text is passed to it as data, never
 
 | How | Where it runs | Docs |
 |---|---|---|
-| GitHub Action (above) | Your repository's CI | [depfix-action](https://github.com/bedilk/depfix-action) |
+| GitHub Action (above) | Your repository's CI | [depfix-action](https://github.com/bedilk/depfix-action), [gh-depfix](https://github.com/bedilk/gh-depfix) |
 | CLI | Your machine | `depfix --help` |
 | Hosted GitHub App | A server you run; users install the App, no workflow file | [docs/hosted.md](docs/hosted.md) |
 | LLM service the Action calls | AWS Lambda | [infra/llm-proxy](infra/llm-proxy) |
