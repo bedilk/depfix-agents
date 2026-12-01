@@ -2,6 +2,15 @@
 
 Thanks for your interest in contributing.
 
+## Contributor License Agreement
+
+Before your first pull request can be merged, you need to sign the
+[depfix Contributor License Agreement](CLA.md). A bot comments on your pull
+request with the sentence to post; you sign once and it covers all your later
+contributions. depfix is released under the [depfix Source Available
+License](LICENSE), and the CLA lets the maintainers distribute your
+contribution under that license and any future one.
+
 ## Setup
 
 ```bash
