@@ -63,7 +63,7 @@ runs:
 
     - name: Install depfix
       shell: bash
-      run: pip install 'depfix-ai==0.3.2'
+      run: pip install 'depfix-ai==0.3.3'
 
     - name: Initialize depfix
       shell: bash
