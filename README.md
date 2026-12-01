@@ -8,40 +8,36 @@
 
 ## Use it
 
-**One command** (needs the [GitHub CLI](https://cli.github.com)):
+1. Add this file to your repository as `.github/workflows/depfix.yml`:
 
-```bash
-gh extension install bedilk/gh-depfix
-gh depfix enable                 # this repository
-gh depfix enable --org my-org    # every repository with npm, Python or Ruby dependencies
-```
+   ```yaml
+   name: depfix
+   on:
+     schedule:
+       - cron: '0 8 * * 1'   # when depfix runs; this is every Monday at 8am UTC
+     workflow_dispatch:      # also lets you run it from the Actions tab
 
-It opens an **Enable depfix** pull request. Merge it and you're done: no API key, no secret.
+   permissions:
+     contents: write
+     pull-requests: write
 
-**Or by hand:** add `.github/workflows/depfix.yml`:
+   jobs:
+     depfix:
+       runs-on: ubuntu-latest
+       steps:
+         - uses: actions/checkout@v4
+         - uses: bedilk/depfix-action@v1
+   ```
 
-```yaml
-name: depfix
-on:
-  schedule:
-    - cron: '0 8 * * 1'   # every Monday at 8am
-  workflow_dispatch:
+2. Turn on **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**.
 
-permissions:
-  contents: write
-  pull-requests: write
+3. That's it. On your schedule, GitHub runs depfix on your repository and it opens pull requests. You review and merge them like any other PR.
 
-jobs:
-  depfix:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: bedilk/depfix-action@v1
-```
+No API key or secret is needed. If you skip step 2, depfix still runs and puts a one-click "create pull request" link on the run page.
 
-and enable **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**. If you skip the setting, depfix still runs and puts a one-click "create pull request" link on the run page.
-
-To run it from a terminal: `pip install depfix-ai`, then `depfix ci --repo OWNER/NAME` with `GITHUB_TOKEN` set.
+**Shortcuts**
+- Steps 1 and 2 in one command, with the [GitHub CLI](https://cli.github.com): `gh extension install bedilk/gh-depfix`, then `gh depfix enable` (or `gh depfix enable --org my-org` for every repository in an organization).
+- Preview locally without opening any PRs: `pip install depfix-ai`, then `depfix ci --repo OWNER/NAME --dry-run` with `GITHUB_TOKEN` set.
 
 ## What you get
 
