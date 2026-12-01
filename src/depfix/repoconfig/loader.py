@@ -14,10 +14,15 @@ from typing import Any
 import yaml
 
 from depfix.repoconfig.models import (
+    _UPDATE_TYPES,
+    _WEEKDAYS,
     SUPPORTED_VERSION,
+    GroupRule,
+    IgnoreRule,
     PathFilter,
     ProviderFilter,
     RepoConfig,
+    Schedule,
 )
 
 _KNOWN_FIELDS = {
@@ -32,6 +37,11 @@ _KNOWN_FIELDS = {
     "providers",
     "paths",
     "ignore",
+    "schedule",
+    "labels",
+    "reviewers",
+    "assignees",
+    "groups",
 }
 _KNOWN_FILTER_FIELDS = {"include", "exclude"}
 
@@ -73,6 +83,7 @@ def parse_repo_config(text: str, *, where: str = "<string>") -> RepoConfig:
             f"{where}: unsupported version {version!r} (depfix supports version {SUPPORTED_VERSION})"
         )
 
+    ignore, ignore_rules = _parse_ignore(data.get("ignore"), f"{where}.ignore")
     return RepoConfig(
         version=version,
         enabled=_bool(data, "enabled", default=True, where=where),
@@ -85,7 +96,13 @@ def parse_repo_config(text: str, *, where: str = "<string>") -> RepoConfig:
         ),
         providers=_parse_filter(data.get("providers"), f"{where}.providers", cls=ProviderFilter),
         paths=_parse_filter(data.get("paths"), f"{where}.paths", cls=PathFilter),
-        ignore=_str_tuple(data.get("ignore"), f"{where}.ignore"),
+        ignore=ignore,
+        ignore_rules=ignore_rules,
+        schedule=_parse_schedule(data.get("schedule"), f"{where}.schedule"),
+        labels=_str_tuple(data.get("labels"), f"{where}.labels"),
+        reviewers=_str_tuple(data.get("reviewers"), f"{where}.reviewers"),
+        assignees=_str_tuple(data.get("assignees"), f"{where}.assignees"),
+        groups=_parse_groups(data.get("groups"), f"{where}.groups"),
         max_repo_mb=_optional_positive_int(data.get("max_repo_mb"), f"{where}.max_repo_mb"),
     )
 
@@ -135,3 +152,85 @@ def _parse_filter(raw: Any, where: str, *, cls: type[ProviderFilter] | type[Path
         include=_str_tuple(raw.get("include"), f"{where}.include"),
         exclude=_str_tuple(raw.get("exclude"), f"{where}.exclude"),
     )
+
+
+def _parse_ignore(raw: Any, where: str) -> tuple[tuple[str, ...], tuple[IgnoreRule, ...]]:
+    """``ignore`` entries: a string (provider id or change key glob), or
+    ``{dependency: NAME, versions: [GLOB, ...]}``."""
+    if raw is None:
+        return (), ()
+    if not isinstance(raw, list):
+        raise RepoConfigError(f"{where}: must be a list")
+    strings: list[str] = []
+    rules: list[IgnoreRule] = []
+    for i, item in enumerate(raw):
+        if isinstance(item, str) and item:
+            strings.append(item)
+            continue
+        if not isinstance(item, dict):
+            raise RepoConfigError(f"{where}[{i}]: must be a string or a mapping")
+        unknown = set(item) - {"dependency", "versions"}
+        if unknown:
+            raise RepoConfigError(f"{where}[{i}]: unknown field(s): {', '.join(sorted(unknown))}")
+        dependency = _optional_str(item.get("dependency"), f"{where}[{i}].dependency")
+        if dependency is None:
+            raise RepoConfigError(f"{where}[{i}].dependency: is required")
+        versions = item.get("versions")
+        if isinstance(versions, str):
+            versions = [versions]
+        rules.append(IgnoreRule(dependency, _str_tuple(versions, f"{where}[{i}].versions")))
+    return tuple(strings), tuple(rules)
+
+
+def _parse_schedule(raw: Any, where: str) -> Schedule:
+    if raw is None:
+        return Schedule()
+    if isinstance(raw, str):
+        raw = {"interval": raw}
+    if not isinstance(raw, dict):
+        raise RepoConfigError(f"{where}: must be a mapping or daily/weekly/monthly")
+    unknown = set(raw) - {"interval", "day"}
+    if unknown:
+        raise RepoConfigError(f"{where}: unknown field(s): {', '.join(sorted(unknown))}")
+    interval = str(raw.get("interval", "daily")).lower()
+    if interval not in ("daily", "weekly", "monthly"):
+        raise RepoConfigError(f"{where}.interval: must be daily, weekly or monthly")
+    day = str(raw.get("day", "monday")).lower()
+    if day not in _WEEKDAYS:
+        raise RepoConfigError(f"{where}.day: must be a weekday name")
+    return Schedule(interval=interval, day=day)
+
+
+def _parse_groups(raw: Any, where: str) -> tuple[GroupRule, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict):
+        raise RepoConfigError(f"{where}: must be a mapping of group name to rules")
+    groups: list[GroupRule] = []
+    for name, rule in raw.items():
+        here = f"{where}.{name}"
+        if not isinstance(name, str) or not name.strip():
+            raise RepoConfigError(f"{where}: group names must be non-empty strings")
+        if not isinstance(rule, dict):
+            raise RepoConfigError(f"{here}: must be a mapping")
+        unknown = set(rule) - {"patterns", "exclude_patterns", "update_types"}
+        if unknown:
+            raise RepoConfigError(f"{here}: unknown field(s): {', '.join(sorted(unknown))}")
+        patterns = _str_tuple(rule.get("patterns"), f"{here}.patterns")
+        if not patterns:
+            raise RepoConfigError(f"{here}.patterns: at least one pattern is required")
+        types = _str_tuple(rule.get("update_types"), f"{here}.update_types") or _UPDATE_TYPES
+        bad = set(types) - set(_UPDATE_TYPES)
+        if bad:
+            raise RepoConfigError(f"{here}.update_types: unknown {', '.join(sorted(bad))}")
+        groups.append(
+            GroupRule(
+                name=name.strip(),
+                patterns=patterns,
+                exclude_patterns=_str_tuple(
+                    rule.get("exclude_patterns"), f"{here}.exclude_patterns"
+                ),
+                update_types=types,
+            )
+        )
+    return tuple(groups)

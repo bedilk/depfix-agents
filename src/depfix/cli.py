@@ -46,6 +46,7 @@ import subprocess
 import sys
 from collections import Counter
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -61,6 +62,7 @@ from depfix import DependencyFixAgent
 
 if TYPE_CHECKING:
     from depfix.registry.client import NpmRegistryClient
+    from depfix.repoconfig.models import Schedule
 from depfix.apply import EditVerdict, FileEdit
 from depfix.classify import (
     Classifier,
@@ -2381,6 +2383,49 @@ def _cmd_ci(args: argparse.Namespace) -> int:
         )
         return 2
 
+    gh_auth = _build_gh_auth(settings)
+    if gh_auth is None:
+        console.print(
+            "[red]Error: no GitHub credentials. Set GITHUB_TOKEN, or GITHUB_APP_ID with "
+            "GITHUB_APP_PRIVATE_KEY or GITHUB_APP_PRIVATE_KEY_PATH.[/red]"
+        )
+        return 2
+
+    # 1. Keep existing PRs current: comment commands, stale PRs.
+    from depfix.core.pr_maintenance import maintain_pull_requests
+    from depfix.gh.lifecycle import REQUESTED_REBASES, REQUESTED_RECREATES
+
+    if not args.dry_run:
+        try:
+            maintenance = maintain_pull_requests(
+                gh_auth=gh_auth,
+                repo=repo,
+                root=root if root.is_dir() else None,
+                config_path=settings.repo_config_filename,
+                api_url=settings.github_api_url,
+            )
+            for line in maintenance.lines():
+                console.print(f"[dim]{line}[/dim]")
+        except Exception as exc:
+            logger.exception("pull request maintenance failed")
+            console.print(f"[yellow]pull request maintenance skipped: {exc}[/yellow]")
+    gh_auth.close()
+
+    # 2. A scheduled run only does new work on the days .depfix.yml's
+    #    `schedule` allows; a manual run, a comment command or a requested
+    #    rebase always proceeds.
+    if os.environ.get("GITHUB_EVENT_NAME") == "schedule" and not (
+        REQUESTED_REBASES or REQUESTED_RECREATES
+    ):
+        schedule = _local_repo_schedule(root, settings.repo_config_filename)
+        if schedule is not None and not schedule.is_due(datetime.now(UTC).date()):
+            console.print(
+                f"[dim]Not scheduled today ({schedule.interval}"
+                f"{' on ' + schedule.day if schedule.interval == 'weekly' else ''}); "
+                "open PRs were maintained, no new updates planned.[/dim]"
+            )
+            return 0
+
     provider_ids = [
         part.strip() for raw in (args.provider or []) for part in raw.split(",") if part.strip()
     ]
@@ -2399,15 +2444,6 @@ def _cmd_ci(args: argparse.Namespace) -> int:
     if not provider_ids:
         console.print("[yellow]No tracked SDK dependencies found; nothing to do.[/yellow]")
         return 0
-
-    gh_auth = _build_gh_auth(settings)
-    if gh_auth is None:
-        console.print(
-            "[red]Error: no GitHub credentials. Set GITHUB_TOKEN, or GITHUB_APP_ID with "
-            "GITHUB_APP_PRIVATE_KEY or GITHUB_APP_PRIVATE_KEY_PATH.[/red]"
-        )
-        return 2
-    gh_auth.close()
 
     # Dependabot proposes every newer release, however far ahead. A major step
     # still opens for review (see _is_major_dependency_review); DRIFT_SCOPE
@@ -2448,7 +2484,27 @@ def _cmd_ci(args: argparse.Namespace) -> int:
     if args.dry_run:
         console.print("[dim]--dry-run: stopping after plan; no branches or PRs written.[/dim]")
         return worst
+    from depfix.orchestrator.plan import PlanArtifact
+
+    if not PlanArtifact.plans_for_repo(repo, directory=settings.plan_dir):
+        # Everything was up to date, ignored or skipped: a normal outcome for
+        # a scheduled run, not an error.
+        console.print("[dim]Nothing to apply: no updates were planned this run.[/dim]")
+        return worst
     return max(worst, stage(["apply", repo, *flags]))
+
+
+def _local_repo_schedule(root: Path, filename: str) -> Schedule | None:
+    """The ``schedule`` from the checked-out ``.depfix.yml``, if readable."""
+    from depfix.repoconfig import RepoConfigError, load_repo_config
+
+    path = root / filename
+    if not path.is_file():
+        return None
+    try:
+        return load_repo_config(path).schedule
+    except (RepoConfigError, OSError):
+        return None
 
 
 def _cmd_init(args: argparse.Namespace) -> int:

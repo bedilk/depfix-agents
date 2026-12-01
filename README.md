@@ -169,6 +169,34 @@ What each pull request contains:
 
 Bumps keep your declaration style: `>=1.0,<2` becomes `>=2.3.0,<3`, `~> 5.0` becomes `~> 8.3`, `^1.2` becomes `^1.4.3`. A release younger than 72 hours is skipped until it ages (`VERSION_COOLDOWN_HOURS`).
 
+### Keeping pull requests current
+
+Like Dependabot, depfix manages its pull requests after opening them:
+
+- **One PR per dependency.** A bump lives on `depfix/<ecosystem>/<dependency>`. When a newer release comes out, that PR is updated instead of a second one being opened, and older depfix PRs for the same dependency are closed as superseded.
+- **Rebased when needed.** A PR that conflicts with its base branch is rebased on the next run. A PR someone else has pushed commits to is never overwritten (use `@depfix recreate` to force it).
+- **Closed when obsolete.** A PR whose dependency the base branch already has at that version or newer, or no longer uses, is closed.
+
+Comment on a depfix PR to control it. Only people with write access can run commands; ignore rules are written to `.depfix.yml` (or proposed in a PR if the branch is protected).
+
+| Comment | Effect |
+|---|---|
+| `@depfix rebase` | Rebase the PR on the next run |
+| `@depfix recreate` | Rebuild the PR, discarding edits made to it |
+| `@depfix ignore this version` | Never propose this version; close the PR |
+| `@depfix ignore this major version` | Skip this major line |
+| `@depfix ignore this dependency` | Stop updating this dependency |
+| `@depfix ignore this provider` | Stop all updates for this provider |
+
+Commands are picked up on the next scheduled or manual run. To act on them immediately, add this trigger to the workflow's `on:`, and `if: github.event_name != 'issue_comment' || startsWith(github.event.comment.body, '@depfix')` to the job:
+
+```yaml
+  issue_comment:
+    types: [created]
+```
+
+`.depfix.yml` also takes `schedule`, `labels`, `reviewers`, `assignees` and `groups`; see [.depfix.yml.example](.depfix.yml.example).
+
 The same run is available locally as `depfix ci --repo OWNER/NAME` with `GITHUB_TOKEN` set.
 
 ### Hosting the LLM service
