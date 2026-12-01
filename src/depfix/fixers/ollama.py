@@ -15,6 +15,7 @@ from datetime import datetime
 import httpx
 
 from depfix.core.models import BreakingChange, FileUsage, LLMCall, Usage
+from depfix.fixers.prompt import build_fix_prompt, unwrap_code
 from depfix.redaction import RedactionError, redact_file_usage
 
 logger = logging.getLogger(__name__)
@@ -138,58 +139,12 @@ class OllamaFixGenerator:
         *,
         feedback: str | None = None,
     ) -> str:
-        usage_locations = "\n".join(
-            f"  - Line {u.line_number}: {u.line_content.strip()}" for u in file_usage.usages
-        )
-
-        examples_section = ""
-        if breaking_change.examples:
-            examples = "\n\n".join(
-                f"Before:\n```javascript\n{before}\n```\n\nAfter:\n```javascript\n{after}\n```"
-                for before, after in breaking_change.examples
-            )
-            examples_section = f"\n\nEXAMPLES OF CORRECT MIGRATION:\n{examples}"
-
-        feedback_section = ""
-        if feedback:
-            feedback_section = (
-                f"\n\nPREVIOUS ATTEMPT FAILED:\n{feedback}\nFix the issue above in this attempt."
-            )
-
-        return f"""You are a senior developer performing a code migration for a breaking API change.
-
-BREAKING CHANGE DETAILS:
-- Package: {breaking_change.package}
-- Version change: {breaking_change.old_version} → {breaking_change.new_version}
-- Old API: {breaking_change.old_api}
-- New API: {breaking_change.new_api}
-
-MIGRATION GUIDE:
-{breaking_change.migration_guide}
-{examples_section}
-
-TASK:
-Update the following code to use the new API. The usages that need to be fixed are:
-{usage_locations}
-
-CURRENT CODE:
-```javascript
-{file_usage.file_content}
-```
-
-REQUIREMENTS:
-1. Replace ALL usages of the old API with the new API
-2. Preserve all other code exactly as-is
-3. Maintain the same code style and formatting
-4. Do not add any comments about the migration
-5. Do not change any imports unless necessary for the new API
-6. Tokens of the form DEPFIX_REDACTED_<hex> stand for redacted secrets: copy each one through unchanged, exactly where it appears
-{feedback_section}
-OUTPUT:
-Return ONLY the complete updated code. No explanations, no markdown code blocks, just the raw code.
-"""
+        """The shared migration prompt, with upstream and repository text fenced
+        as data (see :mod:`depfix.fixers.prompt`)."""
+        return build_fix_prompt(file_usage, breaking_change, feedback=feedback)
 
     def _extract_code(self, response: str) -> str:
+        response = unwrap_code(response)
         code = response.strip()
         if code.startswith("```"):
             lines = code.split("\n")
