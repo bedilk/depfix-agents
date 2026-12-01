@@ -381,6 +381,24 @@ class PullRequests:
         if resp.status_code >= 400:
             logger.warning("assignees not added on #%d: %s", number, resp.text[:200])
 
+    def find_open_issue(self, title: str) -> str | None:
+        """URL of an open issue (not PR) with exactly this title, if any."""
+        resp = self._request("GET", "/issues", params={"state": "open", "per_page": 100})
+        if resp.status_code >= 400:
+            return None
+        for item in resp.json():
+            if item.get("title") == title and "pull_request" not in item:
+                return str(item.get("html_url") or "")
+        return None
+
+    def open_issue(self, title: str, body: str) -> str | None:
+        """Open an issue; None when the token may not (no ``issues: write``)."""
+        resp = self._request("POST", "/issues", json={"title": title, "body": body})
+        if resp.status_code >= 400:
+            logger.info("could not open an issue: %s", resp.text[:200])
+            return None
+        return str(resp.json().get("html_url") or "")
+
     def put_file(
         self, path: str, text: str, *, branch: str, message: str, sha: str | None
     ) -> httpx.Response:

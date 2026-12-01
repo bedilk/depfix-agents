@@ -76,6 +76,7 @@ from depfix.gh import (
     pr_title_for,
 )
 from depfix.gh.branch import branch_name_for_key
+from depfix.gh.fallback import report_pr_not_allowed
 from depfix.gh.lifecycle import (
     REQUESTED_REBASES,
     REQUESTED_RECREATES,
@@ -90,7 +91,7 @@ from depfix.gh.lifecycle import (
     superseded_by,
     with_trailer,
 )
-from depfix.gh.pr import build_upgrade_pr_body
+from depfix.gh.pr import PullRequestsNotAllowed, build_upgrade_pr_body
 from depfix.obs.cost import CostLedger
 from depfix.obs.logging import log_context
 from depfix.orchestrator.budget import RunBudget
@@ -2278,17 +2279,29 @@ class Orchestrator:
                 )
                 existing.meta, existing.body, existing.title = meta, body, title
             else:
-                pr = open_pull_request(
-                    owner=owner,
-                    repo=name,
-                    token=token.token,
-                    head_branch=branch,
-                    base_branch=base_branch,
-                    title=title,
-                    body=body,
-                    draft=draft,
-                    api_url=self._settings.github_api_url,
-                )
+                try:
+                    pr = open_pull_request(
+                        owner=owner,
+                        repo=name,
+                        token=token.token,
+                        head_branch=branch,
+                        base_branch=base_branch,
+                        title=title,
+                        body=body,
+                        draft=draft,
+                        api_url=self._settings.github_api_url,
+                    )
+                except PullRequestsNotAllowed:
+                    # The branch is pushed; only the PR itself is refused.
+                    return report_pr_not_allowed(
+                        prs,
+                        owner=owner,
+                        name=name,
+                        branch=branch,
+                        base=base_branch,
+                        title=title,
+                        api_url=self._settings.github_api_url,
+                    )
                 self._open_depfix_prs.append(
                     OpenPr(
                         number=pr.number,
