@@ -8,30 +8,36 @@
 
 ## Use it
 
-Add `.github/workflows/depfix.yml` to your repository:
+1. Add this file to your repository as `.github/workflows/depfix.yml`:
 
-```yaml
-name: depfix
-on:
-  schedule:
-    - cron: '0 8 * * 1'   # every Monday at 8am
-  workflow_dispatch:
+   ```yaml
+   name: depfix
+   on:
+     schedule:
+       - cron: '0 8 * * 1'   # when depfix runs; this is every Monday at 8am UTC
+     workflow_dispatch:      # also lets you run it from the Actions tab
 
-permissions:
-  contents: write
-  pull-requests: write
+   permissions:
+     contents: write
+     pull-requests: write
 
-jobs:
-  depfix:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: bedilk/depfix-action@v0.3.3
-```
+   jobs:
+     depfix:
+       runs-on: ubuntu-latest
+       steps:
+         - uses: actions/checkout@v4
+         - uses: bedilk/depfix-action@v1
+   ```
 
-Then enable **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**. That's all: no API key, no secret. Model calls go through depfix's LLM service, which accepts the workflow's own token.
+2. Turn on **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**.
 
-To try it from a terminal instead: `pip install depfix-ai`, then `depfix ci --repo OWNER/NAME` with `GITHUB_TOKEN` set.
+3. That's it. On your schedule, GitHub runs depfix on your repository and it opens pull requests. You review and merge them like any other PR.
+
+No API key or secret is needed. If you skip step 2, depfix still runs and puts a one-click "create pull request" link on the run page.
+
+**Shortcuts**
+- Steps 1 and 2 in one command, with the [GitHub CLI](https://cli.github.com): `gh extension install bedilk/gh-depfix`, then `gh depfix enable` (or `gh depfix enable --org my-org` for every repository in an organization).
+- Preview locally without opening any PRs: `pip install depfix-ai`, then `depfix ci --repo OWNER/NAME --dry-run` with `GITHUB_TOKEN` set.
 
 ## What you get
 
@@ -90,7 +96,7 @@ Only code rewrites use a model, and upstream text is passed to it as data, never
 
 | How | Where it runs | Docs |
 |---|---|---|
-| GitHub Action (above) | Your repository's CI | [depfix-action](https://github.com/bedilk/depfix-action) |
+| GitHub Action (above) | Your repository's CI | [depfix-action](https://github.com/bedilk/depfix-action), [gh-depfix](https://github.com/bedilk/gh-depfix) |
 | CLI | Your machine | `depfix --help` |
 | Hosted GitHub App | A server you run; users install the App, no workflow file | [docs/hosted.md](docs/hosted.md) |
 | LLM service the Action calls | AWS Lambda | [infra/llm-proxy](infra/llm-proxy) |

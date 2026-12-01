@@ -581,7 +581,18 @@ def build_drift_comment_body(
     return "\n".join(lines)
 
 
+class PullRequestsNotAllowed(GitHubAppError):
+    """The token may push branches but not open pull requests.
+
+    GitHub returns this for a workflow's GITHUB_TOKEN until the repository
+    enables Settings -> Actions -> General -> "Allow GitHub Actions to create
+    and approve pull requests".
+    """
+
+
 def _raise_for_status(resp: httpx.Response) -> None:
+    if resp.status_code == 403 and "not permitted to create or approve pull requests" in resp.text:
+        raise PullRequestsNotAllowed(resp.text[:300])
     if resp.status_code == 401:
         raise GitHubAppError(
             f"GitHub rejected the token (401 Unauthorized) for {resp.request.url}."
