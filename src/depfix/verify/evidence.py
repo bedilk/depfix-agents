@@ -41,7 +41,7 @@ _MAX_LISTED = 20
 
 
 class Verdict(StrEnum):
-    PASS = "pass"  # the suite ran on both commits and nothing got worse
+    PASS = "pass"  # nosec B105 -- verdict name, not a password
     UNPROVEN = "unproven"  # nothing broke, but the evidence has a gap
     FAIL = "fail"  # the change breaks tests that passed before
 
@@ -151,7 +151,7 @@ def detect_ecosystem(root: Path) -> str:
 
 
 def _git(root: Path, *args: str) -> str:
-    result = subprocess.run(
+    result = subprocess.run(  # nosec B607 -- fixed argv, git resolved from PATH by design
         ["git", "-C", str(root), *args], capture_output=True, text=True, timeout=120
     )
     if result.returncode != 0:
@@ -161,7 +161,7 @@ def _git(root: Path, *args: str) -> str:
 
 def _export(root: Path, sha: str, dest: Path) -> None:
     """Materialise commit ``sha`` in ``dest`` without touching the working tree."""
-    archive = subprocess.run(
+    archive = subprocess.run(  # nosec B607 -- fixed argv, git resolved from PATH by design
         ["git", "-C", str(root), "archive", "--format=tar", sha], capture_output=True, timeout=300
     )
     if archive.returncode != 0:

@@ -43,7 +43,7 @@ _MODEL_WORD = re.compile(r"model", re.IGNORECASE)
 def _git_files(root: Path) -> list[Path] | None:
     """Tracked and untracked-but-not-ignored files, or ``None`` outside a git checkout."""
     try:
-        listed = subprocess.run(
+        listed = subprocess.run(  # nosec B607 -- fixed argv, git resolved from PATH by design
             [
                 "git",
                 "-C",
