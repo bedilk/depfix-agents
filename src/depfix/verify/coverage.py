@@ -118,6 +118,12 @@ def parse_v8_coverage(coverage_dir: Path, file_path: Path) -> set[int]:
     }
 
     We convert byte offsets to line numbers using the file's content.
+
+    Ranges nest: a function called 5 times can contain an ``if`` body with
+    count 0, and the module-level range contains every function, called or
+    not. The innermost range is the truth for an offset, so ranges are applied
+    outermost first and a line counts as executed only if some non-blank
+    character on it ended up with a non-zero count.
     """
     if not coverage_dir.is_dir():
         return set()
@@ -132,10 +138,13 @@ def parse_v8_coverage(coverage_dir: Path, file_path: Path) -> set[int]:
 
     # Build a byte-offset-to-line-number map
     offset_to_line = {}
+    blank_offsets = set()
     offset = 0
     for line_no, line in enumerate(file_content.splitlines(keepends=True), start=1):
-        for _ in range(len(line.encode("utf-8"))):
+        for byte in line.encode("utf-8"):
             offset_to_line[offset] = line_no
+            if byte in b" \t\r\n":
+                blank_offsets.add(offset)
             offset += 1
 
     for cov_file in coverage_dir.glob("coverage-*.json"):
@@ -154,17 +163,19 @@ def parse_v8_coverage(coverage_dir: Path, file_path: Path) -> set[int]:
             else:
                 continue
 
-            for func in script.get("functions", []):
-                for rng in func.get("ranges", []):
-                    count = rng.get("count", 0)
-                    if count == 0:
-                        continue
-                    start = rng.get("startOffset", 0)
-                    end = rng.get("endOffset", 0)
-                    for offset in range(start, end):
-                        line = offset_to_line.get(offset)  # type: ignore[assignment]
-                        if line is not None:
-                            executed.add(line)
+            ranges = [rng for func in script.get("functions", []) for rng in func.get("ranges", [])]
+            ranges.sort(key=lambda r: (r.get("startOffset", 0), -r.get("endOffset", 0)))
+            counts: dict[int, int] = {}
+            for rng in ranges:
+                count = rng.get("count", 0)
+                for offset in range(rng.get("startOffset", 0), rng.get("endOffset", 0)):
+                    counts[offset] = count
+            for offset, count in counts.items():
+                if count == 0 or offset in blank_offsets:
+                    continue
+                line = offset_to_line.get(offset)  # type: ignore[assignment]
+                if line is not None:
+                    executed.add(line)
 
     return executed  # type: ignore[return-value]
 
