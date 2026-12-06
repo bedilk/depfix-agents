@@ -92,6 +92,7 @@ include = ["depfix*"]
 depfix = [
     "py.typed",
     "providers.yaml",
+    "llmmodels/*.yaml",
     "migrations/*.py",
     "migrations/*.mako",
     "migrations/versions/*.py",

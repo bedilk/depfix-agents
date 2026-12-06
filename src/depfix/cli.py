@@ -23,6 +23,16 @@ Subcommands
   (no LLM, no database). Shows version gaps for tracked SDK packages.
 * ``depfix quickstart [--path DIR]`` — guided first-run experience: detects
   SDK dependencies, shows drift, and suggests next steps.
+* ``depfix models [--path DIR] [--fix]`` — find retired or retiring LLM model
+  IDs and replace them
+* ``depfix tools snapshot|diff`` — lock an agent's tool definitions and detect
+  breaking drift against the lock
+* ``depfix evidence --base REF`` — test a change against its base commit and
+  report what actually happened
+* ``depfix regress --tasks FILE --run-cmd CMD`` — run a team's own tasks on a
+  model and compare with a baseline
+* ``depfix replay --runs FILE --cmd CMD`` — replay recorded agent runs through
+  fixed code and compare the answers
 * ``depfix plan [OWNER/NAME ...]`` — run the repository workflow read-only and
   report the verified edits that would be proposed.
 * ``depfix apply [OWNER/NAME ...]`` — run the live repository workflow and open
@@ -2290,6 +2300,418 @@ def _github_slug(root: Path) -> str | None:
     return m.group(1) if m else None
 
 
+def _cmd_models(args: argparse.Namespace) -> int:
+    """Find LLM model IDs that are retired or about to be, and optionally replace them."""
+    from datetime import date
+
+    from depfix.llmmodels import (
+        default_catalog,
+        find_model_usages,
+        load_catalog,
+        restore,
+        rewrite_models,
+    )
+
+    root = Path(args.path or ".").resolve()
+    if not root.is_dir():
+        console.print(f"[red]Error: {root} is not a directory[/red]")
+        return 2
+    catalog = load_catalog(Path(args.catalog)) if args.catalog else default_catalog()
+    today = date.today()
+    usages = find_model_usages(root, catalog)
+    if args.within is not None:
+        usages = [
+            u
+            for u in usages
+            if u.entry.retires is not None and (u.entry.retires - today).days <= args.within
+        ]
+
+    if args.json:
+        print(
+            json.dumps(
+                [
+                    {
+                        "file": u.relpath,
+                        "line": u.line,
+                        "model": u.model,
+                        "provider": u.entry.provider,
+                        "status": u.entry.status(today),
+                        "retires": u.entry.retires.isoformat() if u.entry.retires else None,
+                        "replacement": catalog.final_replacement(u.model),
+                        "note": u.entry.note,
+                        "source_url": u.entry.source_url,
+                    }
+                    for u in usages
+                ],
+                indent=2,
+            )
+        )
+    elif not usages:
+        console.print(
+            f"[green]No retired or retiring model IDs found in {root}"
+            f"{f' within {args.within} days' if args.within is not None else ''}[/green] "
+            f"[dim]({len(catalog.entries)} model IDs checked, list verified {catalog.verified})[/dim]"
+        )
+    else:
+        by_model: dict[str, list] = {}
+        for usage in usages:
+            by_model.setdefault(usage.model, []).append(usage)
+        table = Table(title=f"Model Retirements ({len(usages)} usage(s))", show_lines=False)
+        table.add_column("Model", no_wrap=True)
+        table.add_column("Retires", no_wrap=True)
+        table.add_column("Replace with", overflow="fold")
+        table.add_column("Uses", justify="right")
+        ordered = sorted(
+            by_model.items(), key=lambda kv: (kv[1][0].entry.retires or date.max, kv[0])
+        )
+        for model, found in ordered:
+            entry = found[0].entry
+            if entry.retires is None:
+                due = "[dim]date not announced[/dim]"
+            elif entry.retires <= today:
+                due = f"[red]{entry.retires} retired[/red]"
+            else:
+                due = f"[yellow]{entry.retires} in {(entry.retires - today).days}d[/yellow]"
+            table.add_row(
+                model,
+                due,
+                catalog.final_replacement(model)
+                or f"[dim]your choice: {entry.note or 'none named yet'}[/dim]",
+                str(len(found)),
+            )
+        console.print(table)
+        for usage in usages[:100]:
+            console.print(
+                f"  {usage.relpath}:{usage.line}  [dim]{usage.model}[/dim]", highlight=False
+            )
+        if len(usages) > 100:
+            console.print(f"  [dim]... and {len(usages) - 100} more (use --json for all)[/dim]")
+        sources = sorted({u.entry.source_url for u in usages})
+        console.print(f"[dim]Source: {', '.join(sources)} (verified {catalog.verified})[/dim]")
+
+    if not args.fix or not usages:
+        return 1 if (args.check and usages) else 0
+
+    def run_eval() -> int:
+        return subprocess.run(shlex.split(args.eval_cmd), cwd=root).returncode
+
+    try:
+        before = run_eval() if args.eval_cmd else None
+    except OSError as exc:
+        console.print(f"[red]Error: could not run --eval-cmd: {exc}[/red]")
+        return 2
+    tasks_before = None
+    if args.tasks:
+        from depfix.llmmodels.tasks import compare, load_tasks, run_tasks
+
+        if not args.run_cmd:
+            console.print(
+                "[red]Error: --tasks needs --run-cmd (the command that answers a prompt).[/red]"
+            )
+            return 2
+        try:
+            task_list = load_tasks(Path(args.tasks))
+        except (OSError, ValueError) as exc:
+            console.print(f"[red]Error: {exc}[/red]")
+            return 2
+        console.print(f"[dim]Running {len(task_list)} task(s) on the current models...[/dim]")
+        tasks_before = run_tasks(task_list, args.run_cmd, cwd=root)
+    originals = rewrite_models(root, catalog)
+    if not originals:
+        console.print(
+            "[yellow]Nothing rewritten: no usage has a single named replacement.[/yellow]"
+        )
+        return 1 if args.check else 0
+    console.print(f"[green]Rewrote model IDs in {len(originals)} file(s):[/green]")
+    for relpath in originals:
+        console.print(f"  {relpath}")
+    if args.eval_cmd:
+        after = run_eval()
+        console.print(f"Eval command exit code: {before} before, {after} after")
+        if before == 0 and after != 0:
+            restore(root, originals)
+            console.print(
+                "[red]The eval passed on the old models and fails on the replacements; "
+                "all edits were reverted.[/red]"
+            )
+            return 1
+        if before != 0:
+            console.print(
+                "[yellow]The eval was already failing before the change, so it proves "
+                "nothing either way.[/yellow]"
+            )
+    if tasks_before is not None:
+        console.print(f"[dim]Running {len(task_list)} task(s) on the replacement models...[/dim]")
+        tasks_after = run_tasks(task_list, args.run_cmd, cwd=root)
+        outcome = compare(tasks_before, tasks_after)
+        _print_task_comparison(outcome, tasks_after)
+        if not outcome.ok:
+            restore(root, originals)
+            console.print(
+                f"[red]{len(outcome.regressed)} task(s) passed on the old models and fail on the "
+                "replacements; all edits were reverted.[/red]"
+            )
+            return 1
+    remaining = [u for u in find_model_usages(root, catalog) if u in usages]
+    if remaining:
+        console.print(
+            f"[yellow]{len(remaining)} usage(s) need your choice of replacement (see above).[/yellow]"
+        )
+    return 0
+
+
+def _tools_source_name(args: argparse.Namespace, file_attr: str) -> str:
+    path = getattr(args, file_attr)
+    return Path(path).name if path else (args.mcp_url or shlex.split(args.mcp_cmd)[0])
+
+
+def _tools_from_args(args: argparse.Namespace, *, file_attr: str):
+    """Tool definitions from a file, a local MCP server command, or an MCP URL."""
+    import os
+
+    from depfix.toolschema import load_tools, load_tools_file
+    from depfix.toolschema.fetch import fetch_tools_http, fetch_tools_stdio
+
+    path = getattr(args, file_attr)
+    given = [x for x in (path, args.mcp_cmd, args.mcp_url) if x]
+    if len(given) != 1:
+        raise ValueError("give exactly one tool source: a file, --mcp-cmd or --mcp-url")
+    if path:
+        return load_tools_file(Path(path))
+    if args.mcp_cmd:
+        return load_tools(fetch_tools_stdio(args.mcp_cmd))
+    return load_tools(fetch_tools_http(args.mcp_url, token=os.environ.get("MCP_TOKEN")))
+
+
+def _cmd_tools(args: argparse.Namespace) -> int:
+    """Lock an agent's tool definitions, or diff a newer copy against the lock."""
+    from depfix.core.serde import breaking_change_to_dict
+    from depfix.toolschema import (
+        diff_tools,
+        find_tool_references,
+        load_tools_file,
+        lock_document,
+        to_breaking_change,
+    )
+
+    try:
+        if args.tools_command == "snapshot":
+            tools = _tools_from_args(args, file_attr="source")
+            out = Path(args.out)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            document = lock_document(
+                tools, source=args.server or _tools_source_name(args, "source")
+            )
+            out.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            console.print(f"[green]Locked {len(tools)} tool(s) in {out}[/green]")
+            return 0
+        if args.tools_command != "diff":
+            console.print("[red]Error: pass `depfix tools snapshot` or `depfix tools diff`.[/red]")
+            return 2
+        lock_path = Path(args.lock)
+        old = load_tools_file(lock_path)
+        new = _tools_from_args(args, file_attr="new")
+    except (OSError, ValueError, RuntimeError) as exc:
+        console.print(f"[red]Error: {exc}[/red]")
+        return 2
+
+    server = (
+        args.server or json.loads(lock_path.read_text(encoding="utf-8")).get("source") or "tools"
+    )
+    changes = diff_tools(old, new)
+    breaking = [c for c in changes if c.breaking]
+    if not changes:
+        console.print(f"[green]No drift: {len(new)} tool(s) match {lock_path}[/green]")
+        return 0
+
+    table = Table(
+        title=f"Tool Drift ({len(breaking)} breaking, {len(changes) - len(breaking)} other)"
+    )
+    for column in ("", "Tool", "Parameter", "Change"):
+        table.add_column(column)
+    for change in changes:
+        table.add_row(
+            "[red]BREAKING[/red]" if change.breaking else "[dim]ok[/dim]",
+            change.tool,
+            change.param or "—",
+            change.detail,
+        )
+    console.print(table)
+
+    if args.path and breaking:
+        references = find_tool_references(
+            Path(args.path).resolve(),
+            {c.tool for c in breaking},
+            exclude={lock_path.resolve()} | ({Path(args.new).resolve()} if args.new else set()),
+        )
+        if references:
+            ref_table = Table(title=f"Where this repo uses the broken tools ({len(references)})")
+            for column in ("Tool", "Location", "Line"):
+                ref_table.add_column(column)
+            for ref in references[:50]:
+                ref_table.add_row(ref.tool, f"{ref.relpath}:{ref.line}", ref.snippet)
+            console.print(ref_table)
+        else:
+            console.print("[dim]No references to the broken tools found in the repo.[/dim]")
+
+    if args.emit_changes and breaking:
+        out_dir = Path(args.emit_changes)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for index, change in enumerate(breaking, start=1):
+            slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", change.target)
+            payload = breaking_change_to_dict(to_breaking_change(change, server=server))
+            (out_dir / f"{index:02d}_{slug}.json").write_text(
+                json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+            )
+        console.print(f"[dim]Wrote {len(breaking)} change file(s) to {out_dir}[/dim]")
+
+    if args.update:
+        document = lock_document(new, source=server)
+        lock_path.write_text(
+            json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        console.print(f"[green]Updated {lock_path}[/green]")
+    return 1 if (args.check and breaking) else 0
+
+
+def _cmd_evidence(args: argparse.Namespace) -> int:
+    """Test a change against its base commit and report what actually happened."""
+    import os
+
+    from depfix.gh import post_issue_comment
+    from depfix.verify.evidence import Verdict, collect_evidence, render_markdown
+    from depfix.verify.rules import load_rules
+
+    root = Path(args.path or ".").resolve()
+    console.print(f"[dim]Testing {args.head} against {args.base} in clean copies...[/dim]")
+    try:
+        report = collect_evidence(
+            root,
+            base=args.base,
+            head=args.head,
+            timeout=args.timeout,
+            ecosystem=args.ecosystem,
+            install=not args.no_install,
+            rules=load_rules(Path(args.rules)) if args.rules else None,
+        )
+    except (RuntimeError, OSError, ValueError) as exc:
+        console.print(f"[red]Error: {exc}[/red]")
+        return 2
+    markdown = render_markdown(report)
+    if args.out:
+        Path(args.out).write_text(markdown, encoding="utf-8")
+        console.print(f"[dim]Wrote {args.out}[/dim]")
+    console.print(markdown, markup=False, highlight=False)
+
+    if args.comment_pr is not None:
+        slug = args.repo or _github_slug(root)
+        token = os.environ.get("GITHUB_TOKEN") or get_settings().github_token
+        if not slug or "/" not in slug or not token:
+            console.print(
+                "[yellow]--comment-pr: needs GITHUB_TOKEN and a GitHub repo "
+                "(--repo OWNER/NAME); comment skipped.[/yellow]"
+            )
+        else:
+            owner, name = slug.split("/", 1)
+            try:
+                post_issue_comment(
+                    owner=owner, repo=name, issue_number=args.comment_pr, body=markdown, token=token
+                )
+                console.print(f"[green]Posted evidence on {slug}#{args.comment_pr}[/green]")
+            except Exception as exc:  # a failed comment must not hide the verdict
+                console.print(f"[yellow]--comment-pr failed: {exc}[/yellow]")
+    return 1 if report.verdict is Verdict.FAIL else 0
+
+
+def _print_task_comparison(outcome, results) -> None:
+    """Show which regression tasks changed between two runs."""
+    table = Table(title="Model Regression Tasks")
+    for column in ("Task", "Result", "Why"):
+        table.add_column(column)
+    for label, colour, ids in (
+        ("REGRESSED", "red", outcome.regressed),
+        ("still failing", "yellow", outcome.still_failing),
+        ("fixed", "green", outcome.fixed),
+        ("pass", "dim", outcome.still_passing),
+    ):
+        for task_id in ids:
+            table.add_row(task_id, f"[{colour}]{label}[/{colour}]", results[task_id].why)
+    console.print(table)
+
+
+def _cmd_regress(args: argparse.Namespace) -> int:
+    """Run a team's own tasks against a model and compare with a baseline."""
+    from depfix.llmmodels.tasks import compare, load_results, load_tasks, run_tasks, save_results
+
+    root = Path(args.path or ".").resolve()
+    try:
+        tasks = load_tasks(Path(args.tasks))
+    except (OSError, ValueError) as exc:
+        console.print(f"[red]Error: {exc}[/red]")
+        return 2
+    baseline_file = Path(args.baseline_file)
+    if args.record:
+        results = run_tasks(tasks, args.run_cmd, cwd=root, model=args.model, timeout=args.timeout)
+        save_results(baseline_file, results, model=args.model)
+        failed = [r for r in results.values() if not r.passed]
+        console.print(
+            f"[green]Recorded {len(results)} task result(s) in {baseline_file}[/green] "
+            f"({len(results) - len(failed)} pass, {len(failed)} fail)"
+        )
+        for result in failed:
+            console.print(f"  [yellow]{result.task_id}[/yellow]: {result.why}", highlight=False)
+        return 0
+    if args.baseline_model:
+        console.print(f"[dim]Running {len(tasks)} task(s) on {args.baseline_model}...[/dim]")
+        before = run_tasks(
+            tasks, args.run_cmd, cwd=root, model=args.baseline_model, timeout=args.timeout
+        )
+    elif baseline_file.is_file():
+        before = load_results(baseline_file)
+    else:
+        console.print(
+            "[red]Error: no baseline. Run with --record first, or pass --baseline-model.[/red]"
+        )
+        return 2
+    console.print(
+        f"[dim]Running {len(tasks)} task(s) on {args.model or 'the current model'}...[/dim]"
+    )
+    after = run_tasks(tasks, args.run_cmd, cwd=root, model=args.model, timeout=args.timeout)
+    outcome = compare(before, after)
+    _print_task_comparison(outcome, after)
+    if outcome.ok:
+        console.print(f"[green]No regressions across {len(after)} task(s).[/green]")
+        return 0
+    console.print(f"[red]{len(outcome.regressed)} task(s) regressed.[/red]")
+    return 1
+
+
+def _cmd_replay(args: argparse.Namespace) -> int:
+    """Replay recorded agent runs through fixed code and compare the answers."""
+    from depfix.verify.replay import load_runs, render_markdown, replay
+
+    try:
+        runs = load_runs(Path(args.runs))
+        report = replay(
+            runs,
+            args.cmd,
+            cwd=Path(args.path or ".").resolve(),
+            ignore_fields=frozenset(args.ignore_field or ()),
+            tolerance=args.tolerance,
+            threshold=args.threshold,
+            timeout=args.timeout,
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        console.print(f"[red]Error: {exc}[/red]")
+        return 2
+    markdown = render_markdown(report, command=args.cmd)
+    if args.out:
+        Path(args.out).write_text(markdown, encoding="utf-8")
+        console.print(f"[dim]Wrote {args.out}[/dim]")
+    console.print(markdown, markup=False, highlight=False)
+    return 0 if report.passed else 1
+
+
 def _cmd_quickstart(args: argparse.Namespace) -> int:
     """Guided first-run: detect SDK dependencies, show drift, suggest next steps."""
     settings = get_settings()
@@ -3694,6 +4116,187 @@ def build_parser() -> argparse.ArgumentParser:
         "--interval", type=float, default=900.0, help="Seconds between ticks (default 900)"
     )
     _add_command_logging_arguments(scheduler_p)
+    models_p = sub.add_parser(
+        "models",
+        help="Find LLM model IDs that are retired or retiring, and replace them (no LLM)",
+    )
+    models_p.add_argument("--path", type=str, default=None, help="Directory to scan (default: .)")
+    models_p.add_argument(
+        "--within",
+        type=int,
+        default=None,
+        metavar="DAYS",
+        help="Only report models that retire within DAYS (already retired ones included)",
+    )
+    models_p.add_argument(
+        "--fix", action="store_true", help="Rewrite each model ID to the provider's replacement"
+    )
+    models_p.add_argument(
+        "--eval-cmd",
+        type=str,
+        default=None,
+        metavar="CMD",
+        help="With --fix: run CMD before and after; revert the edits if it starts failing",
+    )
+    models_p.add_argument(
+        "--check", action="store_true", help="Exit 1 when any usage is found (for CI)"
+    )
+    models_p.add_argument("--json", action="store_true", help="Print usages as JSON")
+    models_p.add_argument(
+        "--tasks",
+        type=str,
+        default=None,
+        metavar="FILE",
+        help="With --fix: run these regression tasks before and after; revert if any regress",
+    )
+    models_p.add_argument(
+        "--run-cmd",
+        type=str,
+        default=None,
+        metavar="CMD",
+        help="With --tasks: command that reads a prompt on stdin and prints your app's answer",
+    )
+    models_p.add_argument(
+        "--catalog",
+        type=str,
+        default=None,
+        help="Use this retirements YAML instead of the built-in",
+    )
+    _add_command_logging_arguments(models_p)
+
+    tools_p = sub.add_parser("tools", help="Detect drift in the tools an AI agent calls (no LLM)")
+    tools_sub = tools_p.add_subparsers(dest="tools_command")
+    snapshot_p = tools_sub.add_parser("snapshot", help="Lock the current tool definitions")
+    snapshot_p.add_argument(
+        "--from",
+        dest="source",
+        default=None,
+        metavar="FILE",
+        help="JSON tool definitions: an MCP tools/list result, or an OpenAI/Anthropic tools array",
+    )
+    snapshot_p.add_argument("--out", default=".depfix/tools.lock.json", help="Lock file to write")
+    snapshot_p.add_argument("--server", default=None, help="Name for this tool source")
+    diff_p = tools_sub.add_parser("diff", help="Compare newer tool definitions with the lock")
+    diff_p.add_argument("--lock", default=".depfix/tools.lock.json", help="Lock file to compare to")
+    diff_p.add_argument("--new", default=None, metavar="FILE", help="Current tool definitions")
+    diff_p.add_argument("--server", default=None, help="Name for this tool source")
+    diff_p.add_argument(
+        "--path", default=None, help="Repo to search for references to the broken tools"
+    )
+    diff_p.add_argument(
+        "--emit-changes",
+        default=None,
+        metavar="DIR",
+        help="Write each breaking change as --change-file JSON into DIR",
+    )
+    diff_p.add_argument(
+        "--update", action="store_true", help="Accept the new definitions: rewrite the lock"
+    )
+    diff_p.add_argument(
+        "--check", action="store_true", help="Exit 1 on any breaking change (for CI)"
+    )
+
+    for live_p in (snapshot_p, diff_p):
+        live_p.add_argument(
+            "--mcp-cmd",
+            default=None,
+            metavar="CMD",
+            help="Read tools live from a local MCP server command",
+        )
+        live_p.add_argument(
+            "--mcp-url",
+            default=None,
+            metavar="URL",
+            help="Read tools live from an MCP server URL (bearer token from MCP_TOKEN)",
+        )
+
+    regress_p = sub.add_parser(
+        "regress",
+        help="Run your own tasks against a model and compare with a baseline (no LLM judge)",
+    )
+    regress_p.add_argument(
+        "--tasks", required=True, metavar="FILE", help="YAML of tasks and checks"
+    )
+    regress_p.add_argument(
+        "--run-cmd",
+        required=True,
+        metavar="CMD",
+        help="Command that reads a prompt on stdin and prints the answer; model is in DEPFIX_MODEL",
+    )
+    regress_p.add_argument("--model", default=None, help="Model to test (passed as DEPFIX_MODEL)")
+    regress_p.add_argument("--baseline-model", default=None, help="Also run this model and compare")
+    regress_p.add_argument(
+        "--baseline-file", default=".depfix/model-baseline.json", help="Stored baseline results"
+    )
+    regress_p.add_argument("--record", action="store_true", help="Store this run as the baseline")
+    regress_p.add_argument("--path", default=None, help="Directory to run the command in")
+    regress_p.add_argument("--timeout", type=float, default=120.0, help="Seconds allowed per task")
+    _add_command_logging_arguments(regress_p)
+
+    replay_p = sub.add_parser(
+        "replay",
+        help="Replay recorded agent runs through fixed code and compare the answers (no LLM)",
+    )
+    replay_p.add_argument(
+        "--runs", required=True, metavar="FILE", help="JSON Lines of {id, input, output}"
+    )
+    replay_p.add_argument(
+        "--cmd",
+        required=True,
+        metavar="CMD",
+        help="The fixed code: reads an input on stdin, prints the answer",
+    )
+    replay_p.add_argument(
+        "--ignore-field", action="append", metavar="NAME", help="JSON field to ignore (repeatable)"
+    )
+    replay_p.add_argument(
+        "--tolerance", type=float, default=0.0, help="Allowed difference between numbers"
+    )
+    replay_p.add_argument(
+        "--threshold", type=float, default=1.0, help="Share of runs that must match, 0 to 1"
+    )
+    replay_p.add_argument("--timeout", type=float, default=60.0, help="Seconds allowed per run")
+    replay_p.add_argument("--path", default=None, help="Directory to run the command in")
+    replay_p.add_argument("--out", default=None, metavar="FILE", help="Also write the report here")
+    _add_command_logging_arguments(replay_p)
+
+    evidence_p = sub.add_parser(
+        "evidence",
+        help="Test a change against its base commit and report what actually happened (no LLM)",
+    )
+    evidence_p.add_argument("--path", type=str, default=None, help="Git checkout (default: .)")
+    evidence_p.add_argument("--base", required=True, help="Base ref, e.g. origin/main")
+    evidence_p.add_argument("--head", default="HEAD", help="Ref under test (default: HEAD)")
+    evidence_p.add_argument(
+        "--ecosystem",
+        choices=["javascript", "python", "go", "ruby"],
+        default=None,
+        help="Override ecosystem detection",
+    )
+    evidence_p.add_argument(
+        "--timeout", type=float, default=600.0, help="Seconds allowed per install and per test run"
+    )
+    evidence_p.add_argument(
+        "--no-install", action="store_true", help="Do not install dependencies before testing"
+    )
+    evidence_p.add_argument(
+        "--out", default=None, metavar="FILE", help="Also write the report here"
+    )
+    evidence_p.add_argument(
+        "--comment-pr",
+        type=int,
+        default=None,
+        metavar="NUMBER",
+        help="Post the report on this PR (requires GITHUB_TOKEN)",
+    )
+    evidence_p.add_argument("--repo", default=None, metavar="OWNER/NAME", help="Repo of the PR")
+    evidence_p.add_argument(
+        "--rules",
+        default=None,
+        metavar="FILE",
+        help="YAML of project rules the change must not break",
+    )
+    _add_command_logging_arguments(evidence_p)
 
     return p
 
@@ -4036,6 +4639,16 @@ def _dispatch(args: argparse.Namespace) -> int:
         return _cmd_ci(args)
     if args.command in {"serve", "worker", "scheduler"}:
         return _cmd_hosted(args)
+    if args.command == "models":
+        return _cmd_models(args)
+    if args.command == "tools":
+        return _cmd_tools(args)
+    if args.command == "evidence":
+        return _cmd_evidence(args)
+    if args.command == "regress":
+        return _cmd_regress(args)
+    if args.command == "replay":
+        return _cmd_replay(args)
     if args.command in {"plan", "apply"}:
         return _cmd_pipeline(args)
     return _cmd_run(args)

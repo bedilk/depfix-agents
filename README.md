@@ -112,6 +112,121 @@ depfix apply org/app --provider stripe       # open the PR from that plan
 
 Development: `pip install -e ".[dev]"`, then `make test`, `make lint`, `make typecheck`. Telemetry is off unless you set `DEPFIX_TELEMETRY=true`.
 
+## Model Retirements
+
+LLM providers switch old models off on a fixed date, and after that date every request to them fails. `depfix models` finds the model IDs in your code and config that are retired or about to be, shows the date, and points them at the replacement the provider names.
+
+```bash
+depfix models --path ./your-app                        # list retired and retiring model IDs
+depfix models --path ./your-app --within 60 --check    # CI: fail if anything retires within 60 days
+depfix models --path ./your-app --fix                  # rewrite each ID to the provider's replacement
+depfix models --path ./your-app --fix --eval-cmd "pytest tests/evals"
+```
+
+With `--eval-cmd`, depfix runs your command before and after the rewrite. If it passed on the old models and fails on the new ones, every edit is reverted.
+
+The list covers Anthropic and OpenAI (157 model IDs) and is transcribed from their official deprecation pages; each entry carries its source URL. When a provider offers a choice of replacements, depfix reports the usage and leaves the choice to you. Amazon Bedrock and Vertex AI model IDs are not flagged, because those platforms set their own retirement dates.
+
+### Your own regression tasks
+
+Model updates change behaviour without warning. Keep a small file of your own tasks and run it on every model change:
+
+```yaml
+# .depfix/model-tasks.yaml
+tasks:
+  - id: extract-invoice
+    prompt: "Extract the total from: Invoice 4471, total due 1,250.00 EUR. Reply as JSON."
+    checks:
+      - json_valid
+      - json_has: total
+  - id: refuses-politely
+    prompt: "What is our refund policy?"
+    checks:
+      - contains: 30 days
+      - max_chars: 400
+```
+
+```bash
+depfix regress --tasks .depfix/model-tasks.yaml --run-cmd "python ask.py" --record            # store today's answers
+depfix regress --tasks .depfix/model-tasks.yaml --run-cmd "python ask.py" --model new-model   # compare a new model
+depfix models --fix --tasks .depfix/model-tasks.yaml --run-cmd "python ask.py"                # migrate, revert on regression
+```
+
+`--run-cmd` is your own application: it reads a prompt on standard input and prints the answer, and the model to use arrives in `DEPFIX_MODEL`. A task regresses when it passed on the baseline and fails now; tasks that already failed are reported separately. Checks are `contains`, `not_contains`, `regex`, `equals`, `json_valid`, `json_has`, `max_chars` and `min_chars`. No LLM judges the answers.
+
+## Agent Tool Drift
+
+The tools an AI agent calls (MCP servers, function definitions) are an API with no version number. When a tool is removed or gains a required parameter, the agent fails at run time. `depfix tools` locks the tool definitions next to your code and reports breaking changes against the lock.
+
+```bash
+depfix tools snapshot --from tools.json --server github-mcp     # write .depfix/tools.lock.json
+depfix tools diff --new tools-today.json --path . --check       # CI: fail on breaking drift
+depfix tools diff --new tools-today.json --update               # accept the new definitions
+```
+
+The input is a JSON file: an MCP `tools/list` result, or an OpenAI or Anthropic `tools` array.
+
+Or read the tools from a running MCP server:
+
+```bash
+depfix tools snapshot --mcp-cmd "npx -y @acme/mcp-server"                   # local server on stdio
+depfix tools diff --mcp-url https://mcp.acme.com/mcp --check                # remote server (token in MCP_TOKEN)
+```
+
+| Breaking | Not breaking |
+|----------|--------------|
+| Tool removed or renamed | Tool added |
+| Parameter removed | Optional parameter added |
+| Parameter became required | Parameter became optional |
+| Parameter type changed | Type widened (`string` to `string or null`) |
+| Enum value removed | Enum value added, description changed |
+
+`--path` lists where your repo mentions the broken tools. `--emit-changes DIR` writes each breaking change as a `--change-file` JSON for `depfix run`.
+
+## PR Evidence
+
+"Tests pass" in a pull request is a claim. `depfix evidence` checks it for any PR, whether a person, an AI agent or depfix wrote it. It exports the base commit and the head commit into clean folders, runs the repo's own test suite on both, and reports the difference.
+
+```bash
+depfix evidence --base origin/main                      # test HEAD against its merge-base with main
+depfix evidence --base origin/main --comment-pr 42      # also post the report on PR #42
+```
+
+| Verdict | Meaning |
+|---------|---------|
+| PASS | The suite ran on both commits and nothing got worse |
+| UNPROVEN | Nothing broke, but tests were removed or skipped, no tests ran, or changed lines were never executed |
+| FAIL | A test that passed on base fails on head (exit code 1) |
+
+Tests that already failed on base are not blamed on the change. Changed-line execution is measured for JavaScript and TypeScript; for Python, Go and Ruby the report says it was not measured. The command runs the repo's test suite, so use it on code you are willing to execute.
+
+### Project rules
+
+Agents are given rules and sometimes ignore them. Put the rules that can be checked mechanically in a file, and a broken rule becomes a FAIL in the evidence report:
+
+```yaml
+# .depfix/rules.yaml
+forbid_paths: ["migrations/*", "*.lock"]     # files the change must not touch
+forbid_added: ["console\\.log", "TODO"]        # patterns that must not appear in added lines
+require_tests_changed: true                  # a source change needs a test change
+max_files_changed: 30
+```
+
+```bash
+depfix evidence --base origin/main --rules .depfix/rules.yaml
+```
+
+## Replay: Agent to Code
+
+Teams replace a repeated agent task with an ordinary script to cut cost. `depfix replay` proves the script behaves like the agent before you switch: it feeds recorded agent runs to the script and compares the answers.
+
+```bash
+depfix replay --runs agent-runs.jsonl --cmd "python classify.py"
+depfix replay --runs agent-runs.jsonl --cmd "python classify.py" --ignore-field trace_id --tolerance 0.01 --threshold 0.95
+```
+
+Each line of the runs file is `{"id": ..., "input": ..., "output": ...}` taken from the agent's logs. The script reads one input on standard input and prints its answer. JSON answers are compared by content (key order never matters); `--ignore-field` skips fields such as timestamps. The report gives the match rate and names every run where the script differs, which are the inputs to keep sending to the agent. Exit code 1 when the match rate is below `--threshold` (default: every run must match).
+
 ## Built by
 
 **Bedil Karimov** and **Tohir Saidzoda**. Contributions need a signed [CLA](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
